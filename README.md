@@ -96,6 +96,19 @@ server {
 
 cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 分钟。请勿反复试错密码。
 
+### 推荐给远端客户端的提示词
+
+部分 MCP 客户端会忽略或截断 `initialize.instructions`，也不一定会主动调用 `print_guide`。建议在远端客户端的系统提示或首次会话中附上下面这段，确保对方 Agent 遵守本服务的打印规则：
+
+```text
+你已接入一个打印 MCP 服务。使用前先调用 print_guide 工具获取完整打印规则，并遵守以下原则：
+1. 你只需提交原始文件和打印需求（份数 copies、页码范围 page_range、奇偶页 page_set、图片旋转 rotation、缩放 print_scaling、反色 invert、压缩 compress_images/max_side/quality、日期水印 photo_date_watermark、格式转换 image_format 等），不要先在本机用 sips/ImageMagick/Pillow/LibreOffice 等工具解析、转换或编辑文件。
+2. 文件用 print_file 上传：url / content_base64 / file_path 三选一，必须且只能一个；用 content_base64 时必须同时提供带正确扩展名的 filename。网页用 print_url，纯文字用 print_text。
+3. 所有文档转换、图片处理、PDF 抽页与缩放均由打印服务端本机完成。返回中的 convertedFrom 是转换前的原始文件名，localProcessing 是本机实际执行的处理步骤。
+4. 注意默认值：color 默认 false（黑白），打印彩色内容必须显式传 color=true；所有参数只传需要覆盖默认值的项，不要传空字符串或 null。
+5. 多张图片请逐张调用 print_file；多图拼版（每页 2/4/6/9 张）需在 cups-web 网页端提交。
+```
+
 ## 文件上传与打印方式
 
 所有上传最终由网关处理后提交到 cups-web 的 `POST /api/print`（multipart）。Agent 可随时调用 `print_guide` 获取完整指南（认证、推荐顺序、上传方案、本机处理格式与参数配方、默认值、reprint、排查）。
