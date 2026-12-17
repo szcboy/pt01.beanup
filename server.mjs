@@ -130,17 +130,18 @@ async function createBackendApiKey(cookieHeader, csrfToken) {
   return data.key;
 }
 
-async function loginAndIssueToken(password, sessionId, label) {
+async function loginAndIssueToken(username, password, sessionId, label) {
   if (typeof password !== 'string' || password.length === 0) {
     throw new Error('缺少 password 参数');
   }
+  const user = typeof username === 'string' && username.trim() ? username.trim() : ADMIN_USERNAME;
   const res = await fetch(CUPSWEB_URL + '/api/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: ADMIN_USERNAME, password }),
+    body: JSON.stringify({ username: user, password }),
     signal: AbortSignal.timeout(15000),
   });
-  if (res.status === 401) throw new Error('密码错误');
+  if (res.status === 401) throw new Error('账号或密码错误');
   if (res.status === 429) throw new Error('密码错误次数过多，请 15 分钟后再试');
   if (!res.ok) {
     const t = await res.text().catch(() => '');
@@ -1559,7 +1560,7 @@ const UPLOAD_GUIDE = `打印 MCP 服务使用说明
 所有文档解析/转换、图片处理、PDF 抽页与缩放都由服务端本机完成，不要在调用方预处理或转换文件。
 
 【认证】
-首次调用 login(password="cups-web 管理员密码")，返回 mcp_ 开头的长期 token（只显示一次）；之后请求头带 Authorization: Bearer <token> 即可永久免密，当前会话也自动免密。已认证不要重复 login。
+首次调用 login(username="打印系统账号（默认 admin）", password="打印系统密码")，返回 mcp_ 开头的长期 token（只显示一次）；之后请求头带 Authorization: Bearer <token> 即可永久免密，当前会话也自动免密。已认证不要重复 login。
 
 【使用顺序】
 1. 未认证先 login。
@@ -1626,11 +1627,12 @@ const TOOLS = [
   {
     name: 'login',
     description:
-      '首次对接时验证打印系统密码。验证成功后返回一个长期有效的 token（只显示一次），并让当前 MCP 会话免密；后续请求在 HTTP 头带 Authorization: Bearer <token> 即可永久免密。已认证时无需重复调用。',
+      '首次对接时验证打印系统账号和密码。验证成功后返回一个长期有效的 token（只显示一次），并让当前 MCP 会话免密；后续请求在 HTTP 头带 Authorization: Bearer <token> 即可永久免密。已认证时无需重复调用。',
     inputSchema: {
       type: 'object',
       properties: {
-        password: { type: 'string', description: '打印系统（cups-web 管理员账号）的密码' },
+        username: { type: 'string', description: '打印系统登录账号（cups-web 用户名），默认 admin' },
+        password: { type: 'string', description: '打印系统登录密码' },
         label: { type: 'string', description: '可选，给该 token 的备注名' },
       },
       required: ['password'],
@@ -1855,7 +1857,7 @@ const REPRINT_FIELD_MAP = {
 async function callTool(name, args, authCtx, req) {
   switch (name) {
     case 'login': {
-      const token = await loginAndIssueToken(args.password, getSessionId(req), args.label);
+      const token = await loginAndIssueToken(args.username, args.password, getSessionId(req), args.label);
       return {
         ok: true,
         token,
@@ -2206,7 +2208,7 @@ async function processJsonRpc(req, msg, sessionIdRef) {
           instructions:
             '这是私人打印机 MCP 服务（Streamable HTTP，入口 POST /mcp）。首次使用或不确定流程时，先调用 print_guide 获取完整中文指南（上传方案、支持格式、全部参数与常见错误排查）。\n' +
             '【核心原则】调用方只需提交原始文件和打印需求（份数、页码、旋转、缩放、反色、日期水印、压缩、格式转换等）；所有文档解析、格式转换、图片处理、PDF 页码抽取与缩放均由网关本机完成，不要在远端预处理或转换文件。\n' +
-            '【认证】首次调用 login(password) 提交 cups-web 管理员密码，返回长期 token（仅显示一次）；后续请求头带 Authorization: Bearer <token> 永久免密，当前会话也免密。已认证时不要重复 login。\n' +
+            '【认证】首次调用 login(username, password) 提交 cups-web 账号和密码（username 默认 admin），返回长期 token（仅显示一次）；后续请求头带 Authorization: Bearer <token> 永久免密，当前会话也免密。已认证时不要重复 login。\n' +
             '【推荐顺序】login（未认证时）→ 多台或不确定时 list_printers 取打印机名称/URI → 需要非默认纸张/纸张类型/纸盒时 get_printer_options → print_text / print_file / print_url → list_jobs 或 list_print_history 查进度，cancel_job 取消。所有参数都有默认值，只传需要的，不要传空字符串或 null。\n' +
             '【按内容选工具】纯文字用 print_text（文字放 text，无需上传）；文件/图片用 print_file（url / content_base64 / file_path 三选一，必须且只能一个，每次一个文件，多张图片逐张调用）；网页用 print_url（HTML 用本机无头 Edge 渲染为 PDF；文件直链走同一本机处理管线）；重打历史用 reprint(record_id)。\n' +
             '【上传方案】url=公网可访问直链（网关下载，≤50MB，90s 超时）；content_base64=文件字节 base64（必须同时给带正确扩展名的 filename，可带 data URL 前缀，解码后≤50MB，请求体≤80MB）；file_path=网关所在机器本机路径（支持 ~，仅同机/共享文件系统时可用）。\n' +
