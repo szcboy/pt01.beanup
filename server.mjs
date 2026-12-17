@@ -283,7 +283,17 @@ async function resolvePrinter(input) {
 
 // ---------------- printing helpers ----------------
 
+function assertA4PaperSize(v) {
+  if (v === undefined || v === null) return;
+  const s = String(v).trim();
+  if (!s) return;
+  if (s.toLowerCase() !== 'a4') {
+    throw new Error(`本机打印机仅支持 A4 纸张，paper_size 请勿传 "${s}"（省略或传 "A4"）`);
+  }
+}
+
 function appendPrintOptions(form, args) {
+  assertA4PaperSize(args.paper_size);
   const direct = [
     'copies',
     'sides',
@@ -1493,7 +1503,7 @@ const printOptionProps = {
     description:
       '页面方向，默认 auto。图片场景：单图且 auto 时按图片横竖自动选择页面方向；portrait/landscape 强制纵向/横向（纸张方向，不是旋转图片本身）',
   },
-  paper_size: { type: 'string', description: '纸张/画布尺寸，如 A4、Letter、4x6、5inch 等（依打印机驱动支持）；不传使用打印机默认' },
+  paper_size: { type: 'string', description: '纸张尺寸：本机打印机仅支持 A4，建议省略或传 "A4"；其他尺寸会报错' },
   paper_type: { type: 'string', description: '纸张类型，如 plain、photo（照片纸）' },
   media_source: { type: 'string', description: '进纸来源/纸盒' },
   print_scaling: {
@@ -1591,7 +1601,7 @@ copies=份数（默认 1）
 color=true/false —— 默认 false 即黑白！彩色内容务必传 color=true
 duplex=true/false；sides=one-sided / two-sided-long-edge / two-sided-short-edge
 orientation=auto / portrait / landscape（页面横竖，不旋转图片）
-paper_size=如 A4、Letter、4x6；paper_type=plain、photo 等；media_source=纸盒
+paper_size=仅支持 A4（建议省略或传 "A4"，其他尺寸会报错）；paper_type=plain、photo 等；media_source=纸盒
 print_scaling=fit / fill / auto / none，或百分比 "10"–"400"（"80" 或 "80%" 均可）
   fit=完整显示可能留白；fill=铺满并裁切；百分比：图片为缩到 80% 留白居中，PDF/文档为内容缩放居中；放大铺满用 fill
 page_range="1-3,5"；page_set=all / even / odd / even-reverse
@@ -1696,7 +1706,7 @@ const TOOLS = [
   {
     name: 'print_file',
     description:
-      '打印单个文件：只需上传原始文件 + 打印需求，文档转换、图片处理、PDF 抽页缩放均由服务端本机完成，不要在远端预处理。支持：图片 png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff/psd/ico/jp2/avif；PDF；本机转 PDF 的 html/htm/xhtml、svg、md/markdown、csv、txt/text/log、rtf/rtfd、doc/docx/odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。上传三选一（必须且只能给一个）：url（公网直链，≤50MB，90s）、content_base64（必须同时给带扩展名的 filename；请求体≤80MB、解码后≤50MB）、file_path（服务端本机路径，支持 ~，≤50MB）。常用参数：copies、page_range="1-3,5"、page_set=all/even/odd/even-reverse、rotation（图片顺时针任意角度，先按 EXIF 摆正）、invert、compress_images、max_side、quality、image_format=jpeg/png、photo_date_watermark、print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"）、orientation/paper_size/paper_type/media_source、number_up、watermark_text、mirror、sides/duplex、color（默认 false 黑白，彩色务必 color=true）。多张图片逐张调用。返回含 convertedFrom 与 localProcessing。详见 print_guide。',
+      '打印单个文件：只需上传原始文件 + 打印需求，文档转换、图片处理、PDF 抽页缩放均由服务端本机完成，不要在远端预处理。支持：图片 png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff/psd/ico/jp2/avif；PDF；本机转 PDF 的 html/htm/xhtml、svg、md/markdown、csv、txt/text/log、rtf/rtfd、doc/docx/odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。上传三选一（必须且只能给一个）：url（公网直链，≤50MB，90s）、content_base64（必须同时给带扩展名的 filename；请求体≤80MB、解码后≤50MB）、file_path（服务端本机路径，支持 ~，≤50MB）。常用参数：copies、page_range="1-3,5"、page_set=all/even/odd/even-reverse、rotation（图片顺时针任意角度，先按 EXIF 摆正）、invert、compress_images、max_side、quality、image_format=jpeg/png、photo_date_watermark、print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"）、orientation/paper_size（仅 A4）/paper_type/media_source、number_up、watermark_text、mirror、sides/duplex、color（默认 false 黑白，彩色务必 color=true）。多张图片逐张调用。返回含 convertedFrom 与 localProcessing。详见 print_guide。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1792,7 +1802,7 @@ const TOOLS = [
           enum: ['auto', 'portrait', 'landscape'],
           description: '页面方向；默认沿用原记录',
         },
-        paper_size: { type: 'string', description: '纸张尺寸（如 A4、4x6）；默认沿用原记录' },
+        paper_size: { type: 'string', description: '纸张尺寸：本机打印机仅支持 A4（省略或传 "A4"）' },
         paper_type: { type: 'string', description: '纸张类型（如 plain、photo）；默认沿用原记录' },
         media_source: { type: 'string', description: '进纸来源/纸盒；默认沿用原记录' },
         print_scaling: {
@@ -2080,8 +2090,10 @@ async function callTool(name, args, authCtx, req) {
         printerChanged = printerUri !== record.printerUri;
       }
       if (!printerUri) throw new Error('原记录缺少打印机信息，请显式传 printer 参数');
+      assertA4PaperSize(args.paper_size);
       // 后端 reprint 接口不会自动继承原记录字段（仅照片 orientation 例外），
       // 这里先按记录快照填充全部字段，再用本次显式传入的参数覆盖，确保“只传要改的”。
+      const recPaperSize = String(record.paperSize || '').trim();
       const body = {
         printer: printerUri,
         sides: record.sides || (record.isDuplex ? 'two-sided-long-edge' : 'one-sided'),
@@ -2089,7 +2101,7 @@ async function callTool(name, args, authCtx, req) {
         color: Boolean(record.isColor),
         copies: Number.isInteger(record.copies) && record.copies > 0 ? record.copies : 1,
         orientation: record.orientation || (isPhoto ? 'portrait' : 'auto'),
-        paperSize: record.paperSize || '',
+        paperSize: recPaperSize.toLowerCase() === 'a4' ? recPaperSize : '',
         paperType: record.paperType || '',
         mediaSource: record.mediaSource || '',
         printScaling: record.printScaling || '',
@@ -2213,7 +2225,7 @@ async function processJsonRpc(req, msg, sessionIdRef) {
             '【按内容选工具】纯文字用 print_text（文字放 text，无需上传）；文件/图片用 print_file（url / content_base64 / file_path 三选一，必须且只能一个，每次一个文件，多张图片逐张调用）；网页用 print_url（HTML 用本机无头 Edge 渲染为 PDF；文件直链走同一本机处理管线）；重打历史用 reprint(record_id)。\n' +
             '【上传方案】url=公网可访问直链（网关下载，≤50MB，90s 超时）；content_base64=文件字节 base64（必须同时给带正确扩展名的 filename，可带 data URL 前缀，解码后≤50MB，请求体≤80MB）；file_path=网关所在机器本机路径（支持 ~，仅同机/共享文件系统时可用）。\n' +
             '【支持格式】图片 .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif；.pdf；本机转 PDF 的 .html .htm .xhtml、.svg、.md/.markdown、.csv、.txt/.text/.log、.rtf/.rtfd、.doc/.docx/.odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。转换后支持 page_range/page_set 与百分比缩放。\n' +
-            '【打印参数】copies（份数）；page_range="1-3,5"；page_set=all/even/odd/even-reverse；rotation（仅图片，顺时针任意角度，如 90、-15、37.5，自动先按 EXIF 摆正）；invert；compress_images；max_side；quality(1–100)；image_format=jpeg/png；photo_date_watermark（EXIF 日期水印）；print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"，图片缩小留白居中，PDF/文档内容缩放居中）；orientation=auto/portrait/landscape（页面/纸张方向，非旋转图片）；paper_size（A4、4x6 等，先 get_printer_options 确认）；paper_type（plain/photo 等）；media_source；number_up；watermark_text；mirror；sides/duplex；color（默认 false 黑白！彩色务必 color=true）。\n' +
+            '【打印参数】copies（份数）；page_range="1-3,5"；page_set=all/even/odd/even-reverse；rotation（仅图片，顺时针任意角度，如 90、-15、37.5，自动先按 EXIF 摆正）；invert；compress_images；max_side；quality(1–100)；image_format=jpeg/png；photo_date_watermark（EXIF 日期水印）；print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"，图片缩小留白居中，PDF/文档内容缩放居中）；orientation=auto/portrait/landscape（页面/纸张方向，非旋转图片）；paper_size（本机打印机仅支持 A4，省略或传 "A4"）；paper_type（plain/photo 等）；media_source；number_up；watermark_text；mirror；sides/duplex；color（默认 false 黑白！彩色务必 color=true）。\n' +
             '【返回含义】打印返回含 ok、jobId、pages、sides、isColor、copies，以及 convertedFrom（原始文件名）和 localProcessing（本机处理步骤）；jobId 仅代表已入队（IPP 已接受），不代表已物理打印完成；用 list_jobs / get_printer_status 查看是否卡住或缺纸。\n' +
             '【重打】reprint(record_id) 自动沿用原记录全部参数（含原打印机）并叠加本次传入的覆盖项；图片旋转已在本机处理进文件，不能通过 reprint 修改，需用 print_file 重新上传原图。\n' +
             '【限制】GIF 等动图只取首帧；加密/损坏文件会报错；xls/xlsx/ppt/pptx/ofd 转换失败时请改用 PDF；MCP 每次一张图片，多图每页排版需网页端提交。更多细节与错误处理见 print_guide。',

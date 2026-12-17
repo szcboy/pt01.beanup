@@ -172,7 +172,7 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 | `duplex` | `true` / `false` | `false` | 是否双面；与 `sides` 同时传时 `sides` 优先 |
 | `sides` | `one-sided` / `two-sided-long-edge` / `two-sided-short-edge` | — | 单面 / 双面长边翻页 / 双面短边翻页 |
 | `orientation` | `auto` / `portrait` / `landscape` | `auto` | 页面/纸张方向（不是旋转图片本身）；图片场景单图且 `auto` 时按图片横竖自动选横/纵向 |
-| `paper_size` | 如 `A4`、`Letter`、`4x6`、`5inch` | 打印机默认 | 纸张/画布尺寸（以驱动支持为准，先 `get_printer_options` 确认） |
+| `paper_size` | 仅 `A4` | `A4` | 本机打印机仅支持 A4 纸张：建议省略或传 `"A4"`，其他尺寸会直接报错（不再支持 4x6/Letter 等） |
 | `paper_type` | `plain` / `photo` 等 | 打印机默认 | 纸张类型（依驱动支持） |
 | `media_source` | 纸盒/进纸来源 | 打印机默认 | 仅在需要指定纸盒时传 |
 | `print_scaling` | `fit` / `fill` / `auto` / `none` / 百分比 `"10"`–`"400"` | 打印机/CUPS 默认 | 缩放方式，见下 |
@@ -215,7 +215,7 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 | 需求 | 参数 |
 | --- | --- |
 | 照片完整打印不裁切 | `print_scaling="fit"`（可选 `paper_size`、`orientation="auto"`） |
-| 6 寸照片无边距铺满 | `paper_size="4x6", paper_type="photo", print_scaling="fill", color=true` |
+| 照片铺满 A4 打印（可能裁切） | `paper_type="photo", print_scaling="fill", color=true`（纸张固定 A4） |
 | 只打印第 2–4 页，打印 3 份 | `page_range="2-4", copies=3`（PDF/文档本机抽页） |
 | 只打印奇数页 / 偶数页倒序 | `page_set="odd"` / `page_set="even-reverse"` |
 | 照片方向横着出来了 | `rotation=90`（或 `-90`/`180`，支持任意角度）旋转图片内容；整页横竖不对再调 `orientation="landscape"/"portrait"` |
