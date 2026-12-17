@@ -105,7 +105,7 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 你已接入一个打印 MCP 服务。使用前先调用 print_guide 工具获取打印规则，并遵守以下原则：
 1. 若尚未认证，先调用 login(username, password)（账号密码由用户单独提供），返回的 mcp_ token 只显示一次，请保存并写入 MCP 请求头 Authorization: Bearer <token>。
 2. 你只需提交原始文件和打印需求（份数 copies、页码范围 page_range、奇偶页 page_set、图片旋转 rotation、缩放 print_scaling、反色 invert、压缩 compress_images/max_side/quality、日期水印 photo_date_watermark、格式转换 image_format 等），不要先在本机用 sips/ImageMagick/Pillow/LibreOffice 等工具解析、转换或编辑文件。
-3. 文件用 print_file 上传：file_id / url / content_base64 / file_path 四选一，必须且只能一个。推荐先用 POST https://pt01.beanup.com/upload（Authorization: Bearer <token>，multipart 字段名 file）上传原文件拿到 file_id，再调用 print_file(file_id=...)，避免把大文件转成 base64 塞进 MCP 请求；用 content_base64 时必须同时提供带正确扩展名的 filename。网页用 print_url，纯文字用 print_text。
+3. 文件用 print_file 上传：file_id / url / content_base64 / file_path 四选一，必须且只能一个。推荐先用 POST https://pt01.beanup.com/upload（Authorization: Bearer <token>，multipart 字段名 file）上传原文件拿到 file_id，再调用 print_file(file_id=...)，避免把大文件转成 base64 塞进 MCP 请求；用 content_base64 时必须同时提供带正确扩展名的 filename。网页用 print_url，纯文字用 print_text（服务端默认用 A4 纸张、宋体 5 号字 10.5pt 排版，无需远端指定字体字号）。
 4. 所有文档转换、图片处理、PDF 抽页与缩放均由打印服务端本机完成。返回中的 convertedFrom 是转换前的原始文件名，localProcessing 是本机实际执行的处理步骤。
 5. 注意默认值：color 默认 false（黑白），打印彩色内容必须显式传 color=true；所有参数只传需要覆盖默认值的项，不要传空字符串或 null。
 6. 多张图片请逐张调用 print_file；多图拼版（每页 2/4/6/9 张）需在 cups-web 网页端提交。
@@ -117,7 +117,7 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 
 | 打印类型 | 工具 | 文件如何提供 | 说明 |
 | --- | --- | --- | --- |
-| 纯文本 | `print_text` | `text` 字符串 | 无需上传文件；网关生成 UTF-8 文本文件后打印 |
+| 纯文本 | `print_text` | `text` 字符串 | 无需上传文件；网关本机按 A4 纸张、宋体 5 号字（10.5pt）默认排版为 PDF 后打印 |
 | 文件（PDF、图片、文档、表格/演示、OFD 等） | `print_file` | `file_id` / `url` / `content_base64` / `file_path` 四选一 | 推荐先 `POST /upload` 拿 `file_id`；直接传原始文件 + 打印需求，网关本机自动转换/处理 |
 | 网页或网络链接 | `print_url` | `url` | HTML 网页用本机无头 Edge 渲染为 PDF；文件直链按类型走本机处理管线 |
 | 历史文件 | `reprint` | `record_id` | 复用服务端已保存的文件，无需重新上传 |
@@ -179,7 +179,7 @@ curl -sS -H "Authorization: Bearer $MCP_TOKEN" \
 | --- | --- | --- |
 | 图片 | `.png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif` | 系统图像框架解码：自动按 EXIF 方向摆正，再执行旋转、反色、百分比缩放、压缩、日期水印、格式转换，输出 JPEG 或 PNG。**无任何处理需求时原样透传，不重编码**。GIF 只取第一帧。 |
 | PDF | `.pdf` | 本机读取页数并按 `page_range` / `page_set` 抽取重排；百分比 `print_scaling` 在本机按内容缩放并居中（页面尺寸不变）。 |
-| 本机转 PDF | `.html .htm .xhtml`、`.svg`、`.md .markdown`、`.csv`、`.txt .text .log`、`.rtf .rtfd .doc .docx .odt` | HTML 用无头 Edge 渲染；SVG 排版居中后 Edge 渲染；Markdown/CSV/纯文本先生成排版 HTML 再 Edge 渲染；RTF/DOC/DOCX/ODT 先用 `textutil` 转 HTML 再 Edge 渲染。转出 PDF 后同样支持页码抽取与百分比缩放。 |
+| 本机转 PDF | `.html .htm .xhtml`、`.svg`、`.md .markdown`、`.csv`、`.txt .text .log`、`.rtf .rtfd .doc .docx .odt` | HTML 用无头 Edge 渲染；SVG 排版居中后 Edge 渲染；Markdown/CSV/纯文本先生成排版 HTML 再 Edge 渲染；其中纯文本（含 `print_text`）默认 A4 纸张、20mm 页边距、宋体 5 号字（10.5pt）、1.5 倍行距；RTF/DOC/DOCX/ODT 先用 `textutil` 转 HTML 再 Edge 渲染。转出 PDF 后同样支持页码抽取与百分比缩放。 |
 | 交 cups-web 后端 | `.xls .xlsx .ppt .pptx .ofd` | 原样提交由 cups-web 转换（若失败或效果不佳，建议提供 PDF 重试）。 |
 
 - 加密、需要密码或损坏的文件无法解析会报错。
@@ -295,7 +295,7 @@ curl -sS -H "Authorization: Bearer $MCP_TOKEN" \
 | `list_printers` | 列出打印机（名称、URI、型号）；多台或不确定时先调用 |
 | `get_printer_status` | 查询打印机实时状态（不传 printer 则查全部） |
 | `get_printer_options` | 查询指定打印机的驱动选项（纸张尺寸/类型/纸盒合法取值） |
-| `print_text` | 打印纯文本（text） |
+| `print_text` | 打印纯文本（text）；默认 A4、宋体 5 号（10.5pt）排版 |
 | `print_file` | 打印文件：`file_id` / `url` / `content_base64` / `file_path` 四选一（推荐 `POST /upload` 拿 `file_id`）；原始文件 + 打印需求，解析/转换/图片处理全部本机完成 |
 | `print_url` | 打印网页或链接：HTML 用无头 Edge 转 PDF，文件直链走本机处理管线 |
 | `list_jobs` | 查看当前打印队列中未完成的任务 |

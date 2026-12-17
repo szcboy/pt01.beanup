@@ -1031,6 +1031,12 @@ th { background: #eee; }
 img { max-width: 100%; height: auto; }
 `;
 
+// 纯文本（print_text 与 .txt/.text/.log）默认排版：A4 纸张、宋体 5 号字（10.5pt）
+const PLAIN_TEXT_CSS = `@page { size: A4; margin: 20mm; }
+body { font-family: "SimSun", "宋体", "Songti SC", "STSong", serif; font-size: 10.5pt; line-height: 1.5; color: #000; }
+pre { font-family: "SimSun", "宋体", "Songti SC", "STSong", serif; font-size: 10.5pt; line-height: 1.5; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; tab-size: 4; margin: 0; }
+`;
+
 function buildHtmlDocument(title, bodyHtml, extraCss = '') {
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>${BASE_DOC_CSS}${extraCss}</style></head><body>${bodyHtml}</body></html>`;
 }
@@ -1486,9 +1492,14 @@ async function convertDocumentToPdf(buf, filename, ext, steps, tempDir) {
       body = `<pre>${escapeHtml(text)}</pre>`;
       label = '纯文本';
     }
-    const html = buildHtmlDocument(base || filename, body);
+    const isPlain = PLAIN_TEXT_EXTS.has(ext);
+    const html = buildHtmlDocument(base || filename, body, isPlain ? PLAIN_TEXT_CSS : '');
     const pdf = await htmlBufferToPdf(html, tempDir, 'doc');
-    steps.push(`本机将 ${label} 排版并渲染为 PDF`);
+    steps.push(
+      isPlain
+        ? '本机将纯文本按 A4 纸张、宋体 5 号（10.5pt）默认排版并渲染为 PDF'
+        : `本机将 ${label} 排版并渲染为 PDF`
+    );
     return pdf;
   }
   if (TEXTUTIL_EXTS.has(ext)) {
@@ -1668,6 +1679,9 @@ const UPLOAD_GUIDE = `打印 MCP 服务使用说明
    - 重打历史 → reprint(record_id)
 5. 查进度 list_jobs / list_print_history，取消 cancel_job。
 
+【纯文本默认排版】
+print_text 与纯文本文件（.txt .text .log）由服务端本机排版，默认 A4 纸张、宋体 5 号字（10.5pt）、标准页边距；无需在远端设置字体或排版。
+
 【print_file 上传四选一（必须且只能一个）】
 - file_id（推荐）：先 POST /upload 上传文件（地址与 MCP 同源，如 https://<域名>/upload；请求头 Authorization: Bearer <token>；multipart/form-data，文件字段名 file），返回 file_id 后调用 print_file(file_id=...)。适合大文件、避免在 MCP JSON 里传大段 base64。文件有效期 ${UPLOAD_TTL_LABEL}。上传响应也返回 filename/size/expires_at。
   示例：curl -H "Authorization: Bearer $TOKEN" -F "file=@report.pdf" https://<域名>/upload
@@ -1679,7 +1693,7 @@ const UPLOAD_GUIDE = `打印 MCP 服务使用说明
 【支持格式（务必保留正确扩展名）】
 - 图片：png jpg jpeg gif webp bmp heic heif tif tiff psd ico jp2 avif（GIF 仅取首帧）
 - PDF：支持本机按 page_range/page_set 抽页与百分比缩放
-- 本机转 PDF：html htm xhtml、svg、md markdown、csv、txt text log、rtf rtfd、doc docx odt（转出后同样支持页码与百分比缩放）
+- 本机转 PDF：html htm xhtml、svg、md markdown、csv、txt text log、rtf rtfd、doc docx odt（转出后同样支持页码与百分比缩放；其中 txt/text/log 纯文本按 A4、宋体 5 号 / 10.5pt 默认排版）
 - 交 cups-web 后端：xls xlsx ppt pptx ofd
 损坏/加密文件会报错；图片无法解码且带处理参数会报错，可改用其他图片或 PDF。
 
@@ -1779,7 +1793,7 @@ const TOOLS = [
   {
     name: 'print_text',
     description:
-      '打印纯文本（无需上传文件）：text 直接放要打印的内容（支持多行 UTF-8），网关生成 UTF-8 TXT 后提交打印；filename 可选（默认 print-text-<时间戳>.txt）。适合便签、小票、临时内容。支持全部通用打印参数；注意 color 默认 false（黑白），如需彩色请传 color=true。',
+      '打印纯文本（无需上传文件）：text 直接放要打印的内容（支持多行 UTF-8），网关在本机按 A4 纸张布局、默认宋体 5 号字（10.5pt）排版为 PDF 后打印；filename 可选（默认 print-text-<时间戳>.txt）。适合便签、小票、临时内容。支持全部通用打印参数；注意 color 默认 false（黑白），如需彩色请传 color=true。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2014,8 +2028,10 @@ async function callTool(name, args, authCtx, req) {
       const { text, filename } = args;
       if (typeof text !== 'string' || text.length === 0) throw new Error('缺少 text 参数');
       const fname = filename || `print-text-${Date.now()}.txt`;
-      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-      return submitPrint(args.printer, blob, fname, args);
+      const procName = PLAIN_TEXT_EXTS.has(extOf(fname)) ? fname : `${fname}.txt`;
+      const prepared = await prepareLocalPrint(Buffer.from(text, 'utf8'), procName, 'text/plain', args);
+      const blob = new Blob([prepared.buf], { type: prepared.mime });
+      return submitPrint(args.printer, blob, prepared.filename, prepared.args, prepared.meta);
     }
     case 'print_file': {
       const hasFileId = typeof args.file_id === 'string' && args.file_id.trim();
@@ -2321,9 +2337,9 @@ async function processJsonRpc(req, msg, sessionIdRef) {
             '【核心原则】调用方只需提交原始文件和打印需求（份数、页码、旋转、缩放、反色、日期水印、压缩、格式转换等）；所有文档解析、格式转换、图片处理、PDF 页码抽取与缩放均由网关本机完成，不要在远端预处理或转换文件。\n' +
             '【认证】首次调用 login(username, password) 提交 cups-web 账号和密码（username 默认 admin），返回长期 token（仅显示一次）；后续请求头带 Authorization: Bearer <token> 永久免密，当前会话也免密。已认证时不要重复 login。\n' +
             '【推荐顺序】login（未认证时）→ 多台或不确定时 list_printers 取打印机名称/URI → 需要非默认纸张/纸张类型/纸盒时 get_printer_options → print_text / print_file / print_url → list_jobs 或 list_print_history 查进度，cancel_job 取消。所有参数都有默认值，只传需要的，不要传空字符串或 null。\n' +
-            '【按内容选工具】纯文字用 print_text（文字放 text，无需上传）；文件/图片用 print_file（file_id / url / content_base64 / file_path 四选一，必须且只能一个，每次一个文件，多张图片逐张调用）；网页用 print_url（HTML 用本机无头 Edge 渲染为 PDF；文件直链走同一本机处理管线）；重打历史用 reprint(record_id)。\n' +
+            '【按内容选工具】纯文字用 print_text（文字放 text，无需上传；服务端本机按 A4、宋体 5 号 / 10.5pt 默认排版）；文件/图片用 print_file（file_id / url / content_base64 / file_path 四选一，必须且只能一个，每次一个文件，多张图片逐张调用）；网页用 print_url（HTML 用本机无头 Edge 渲染为 PDF；文件直链走同一本机处理管线）；重打历史用 reprint(record_id)。\n' +
             `【上传方案】file_id=先 POST /upload（与 MCP 同源，请求头 Authorization: Bearer <token>，multipart 字段 file）换取，再用 print_file(file_id=...)，推荐大文件、有效期 ${UPLOAD_TTL_LABEL}；url=公网可访问直链（网关下载，≤50MB，90s 超时）；content_base64=文件字节 base64（必须同时给带正确扩展名的 filename，可带 data URL 前缀，解码后≤50MB，请求体≤80MB）；file_path=网关所在机器本机路径（支持 ~，仅同机/共享文件系统时可用）。\n` +
-            '【支持格式】图片 .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif；.pdf；本机转 PDF 的 .html .htm .xhtml、.svg、.md/.markdown、.csv、.txt/.text/.log、.rtf/.rtfd、.doc/.docx/.odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。转换后支持 page_range/page_set 与百分比缩放。\n' +
+            '【支持格式】图片 .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif；.pdf；本机转 PDF 的 .html .htm .xhtml、.svg、.md/.markdown、.csv、.txt/.text/.log（纯文本按 A4、宋体 5 号 / 10.5pt 默认排版）、.rtf/.rtfd、.doc/.docx/.odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。转换后支持 page_range/page_set 与百分比缩放。\n' +
             '【打印参数】copies（份数）；page_range="1-3,5"；page_set=all/even/odd/even-reverse；rotation（仅图片，顺时针任意角度，如 90、-15、37.5，自动先按 EXIF 摆正）；invert；compress_images；max_side；quality(1–100)；image_format=jpeg/png；photo_date_watermark（EXIF 日期水印）；print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"，图片缩小留白居中，PDF/文档内容缩放居中）；orientation=auto/portrait/landscape（页面/纸张方向，非旋转图片）；paper_size（本机打印机仅支持 A4，省略或传 "A4"）；paper_type（plain/photo 等）；media_source；number_up；watermark_text；mirror；sides/duplex；color（默认 false 黑白！彩色务必 color=true）。\n' +
             '【返回含义】打印返回含 ok、jobId、pages、sides、isColor、copies，以及 convertedFrom（原始文件名）和 localProcessing（本机处理步骤）；jobId 仅代表已入队（IPP 已接受），不代表已物理打印完成；用 list_jobs / get_printer_status 查看是否卡住或缺纸。\n' +
             '【重打】reprint(record_id) 自动沿用原记录全部参数（含原打印机）并叠加本次传入的覆盖项；图片旋转已在本机处理进文件，不能通过 reprint 修改，需用 print_file 重新上传原图。\n' +
