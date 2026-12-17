@@ -15,6 +15,9 @@ const STATE_FILE = process.env.STATE_FILE || path.join(path.dirname(fileURLToPat
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
 const MAX_FETCH_BYTES = 50 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 80 * 1024 * 1024;
+const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(os.tmpdir(), 'cups-mcp-uploads');
+const UPLOAD_TTL_MS = Math.max(60 * 1000, Number(process.env.UPLOAD_TTL_MS || 60 * 60 * 1000));
+const UPLOAD_TTL_LABEL = UPLOAD_TTL_MS >= 3600000 ? `${Math.round(UPLOAD_TTL_MS / 3600000)} 小时` : `${Math.round(UPLOAD_TTL_MS / 60000)} 分钟`;
 const EDGE_BIN = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
 const TEXTUTIL_BIN = '/usr/bin/textutil';
 const OSASCRIPT_BIN = '/usr/bin/osascript';
@@ -478,6 +481,88 @@ async function fetchUrlBuffer(url) {
     contentType: String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(),
     filename: filenameFromUrl(res.url || url),
   };
+}
+
+// ---------------- uploaded files (POST /upload -> file_id -> print_file) ----------------
+
+function ensureUploadDir() {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(UPLOAD_DIR, 0o700);
+  } catch {}
+}
+
+const uploadBinPath = (id) => path.join(UPLOAD_DIR, id + '.bin');
+const uploadMetaPath = (id) => path.join(UPLOAD_DIR, id + '.json');
+
+function removeUpload(id) {
+  for (const p of [uploadBinPath(id), uploadMetaPath(id)]) {
+    try {
+      fs.unlinkSync(p);
+    } catch {}
+  }
+}
+
+function cleanupExpiredUploads() {
+  try {
+    if (!fs.existsSync(UPLOAD_DIR)) return;
+    const now = Date.now();
+    for (const name of fs.readdirSync(UPLOAD_DIR)) {
+      if (!name.endsWith('.json')) continue;
+      const id = name.slice(0, -5);
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(UPLOAD_DIR, name), 'utf8'));
+        if (!(Date.parse(meta.expires_at) > now)) removeUpload(id);
+      } catch {
+        removeUpload(id);
+      }
+    }
+  } catch (e) {
+    log('cleanup uploads failed:', e.message);
+  }
+}
+
+function saveUploadedFile(buf, filename, mime) {
+  ensureUploadDir();
+  cleanupExpiredUploads();
+  const id = 'up_' + crypto.randomBytes(16).toString('hex');
+  const now = Date.now();
+  const meta = {
+    file_id: id,
+    filename,
+    mime: mime || mimeFromFilename(filename, 'application/octet-stream'),
+    size: buf.length,
+    created_at: new Date(now).toISOString(),
+    expires_at: new Date(now + UPLOAD_TTL_MS).toISOString(),
+  };
+  fs.writeFileSync(uploadBinPath(id), buf, { mode: 0o600 });
+  fs.writeFileSync(uploadMetaPath(id), JSON.stringify(meta), { mode: 0o600 });
+  return meta;
+}
+
+function loadUploadedFile(fileId) {
+  if (!/^up_[a-f0-9]{32}$/.test(fileId)) throw new Error('file_id 格式无效');
+  const mp = uploadMetaPath(fileId);
+  if (!fs.existsSync(mp)) {
+    throw new Error(`file_id 不存在或已过期（上传文件有效期 ${UPLOAD_TTL_LABEL}），请重新调用 POST /upload 上传`);
+  }
+  let meta;
+  try {
+    meta = JSON.parse(fs.readFileSync(mp, 'utf8'));
+  } catch {
+    removeUpload(fileId);
+    throw new Error('file_id 元数据损坏，请重新上传');
+  }
+  if (!(Date.parse(meta.expires_at) > Date.now())) {
+    removeUpload(fileId);
+    throw new Error(`file_id 已过期（上传文件有效期 ${UPLOAD_TTL_LABEL}），请重新调用 POST /upload 上传`);
+  }
+  const bp = uploadBinPath(fileId);
+  if (!fs.existsSync(bp)) {
+    removeUpload(fileId);
+    throw new Error('file_id 对应的文件缺失，请重新上传');
+  }
+  return { buf: fs.readFileSync(bp), filename: meta.filename, mime: meta.mime, meta };
 }
 
 function edgePrintUrl(url, outPdf, opts = {}) {
@@ -1583,7 +1668,9 @@ const UPLOAD_GUIDE = `打印 MCP 服务使用说明
    - 重打历史 → reprint(record_id)
 5. 查进度 list_jobs / list_print_history，取消 cancel_job。
 
-【print_file 上传三选一（必须且只能一个）】
+【print_file 上传四选一（必须且只能一个）】
+- file_id（推荐）：先 POST /upload 上传文件（地址与 MCP 同源，如 https://<域名>/upload；请求头 Authorization: Bearer <token>；multipart/form-data，文件字段名 file），返回 file_id 后调用 print_file(file_id=...)。适合大文件、避免在 MCP JSON 里传大段 base64。文件有效期 ${UPLOAD_TTL_LABEL}。上传响应也返回 filename/size/expires_at。
+  示例：curl -H "Authorization: Bearer $TOKEN" -F "file=@report.pdf" https://<域名>/upload
 - url：公网可访问的文件直链，服务端下载（≤50MB，90 秒超时）。
 - content_base64：文件 base64，必须同时提供带正确扩展名的 filename（如 report.pdf、photo.jpg）；解码后 ≤50MB，请求体 ≤80MB。
 - file_path：服务端本机路径（支持 ~，仅同机/共享文件系统可用，≤50MB）。
@@ -1628,7 +1715,8 @@ jobId 仅代表已入队，不代表已出纸。
   “尚未认证/token 无效” → 先 login，并在请求头带 Authorization: Bearer <token>
   “存在多台打印机” → 用 printer 指定名称或 URI
   content_base64 缺 filename → 补上带扩展名的 filename
-  “文件过大” → 单文件 50MB、请求体 80MB 限制，可改用 url/file_path
+  “文件过大” → 单文件 50MB、请求体 80MB 限制，可改用 POST /upload 拿 file_id 或 url/file_path
+  file_id 过期/不存在 → 重新 POST /upload 上传
   打印成黑白 → 传 color=true`;
 
 
@@ -1656,7 +1744,7 @@ const TOOLS = [
   {
     name: 'print_guide',
     description:
-      '获取本服务简明使用说明。首次使用或不确定工具、参数时先调用。核心原则：只提交原始文件和打印需求，文档转换/图片处理/PDF 抽页缩放均由服务端本机完成，不要在远端预处理。说明涵盖认证、调用顺序、print_file 上传三选一与支持格式、常用参数默认值（注意 color 默认 false 黑白）、返回字段与常见报错。',
+      '获取本服务简明使用说明。首次使用或不确定工具、参数时先调用。核心原则：只提交原始文件和打印需求，文档转换/图片处理/PDF 抽页缩放均由服务端本机完成，不要在远端预处理。说明涵盖认证、调用顺序、print_file 上传四选一（含 POST /upload + file_id）与支持格式、常用参数默认值（注意 color 默认 false 黑白）、返回字段与常见报错。',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -1706,27 +1794,32 @@ const TOOLS = [
   {
     name: 'print_file',
     description:
-      '打印单个文件：只需上传原始文件 + 打印需求，文档转换、图片处理、PDF 抽页缩放均由服务端本机完成，不要在远端预处理。支持：图片 png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff/psd/ico/jp2/avif；PDF；本机转 PDF 的 html/htm/xhtml、svg、md/markdown、csv、txt/text/log、rtf/rtfd、doc/docx/odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。上传三选一（必须且只能给一个）：url（公网直链，≤50MB，90s）、content_base64（必须同时给带扩展名的 filename；请求体≤80MB、解码后≤50MB）、file_path（服务端本机路径，支持 ~，≤50MB）。常用参数：copies、page_range="1-3,5"、page_set=all/even/odd/even-reverse、rotation（图片顺时针任意角度，先按 EXIF 摆正）、invert、compress_images、max_side、quality、image_format=jpeg/png、photo_date_watermark、print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"）、orientation/paper_size（仅 A4）/paper_type/media_source、number_up、watermark_text、mirror、sides/duplex、color（默认 false 黑白，彩色务必 color=true）。多张图片逐张调用。返回含 convertedFrom 与 localProcessing。详见 print_guide。',
+      `打印单个文件：只需上传原始文件 + 打印需求，文档转换、图片处理、PDF 抽页缩放均由服务端本机完成，不要在远端预处理。支持：图片 png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff/psd/ico/jp2/avif；PDF；本机转 PDF 的 html/htm/xhtml、svg、md/markdown、csv、txt/text/log、rtf/rtfd、doc/docx/odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。上传四选一（必须且只能给一个）：file_id（先 POST /upload 上传文件换取，推荐大文件/格式多时用，有效期 ${UPLOAD_TTL_LABEL}）、url（公网直链，≤50MB，90s）、content_base64（必须同时给带扩展名的 filename；请求体≤80MB、解码后≤50MB）、file_path（服务端本机路径，支持 ~，≤50MB）。POST /upload 使用同一服务地址与认证头 Authorization: Bearer <token>，multipart 字段名 file。常用参数：copies、page_range="1-3,5"、page_set=all/even/odd/even-reverse、rotation（图片顺时针任意角度，先按 EXIF 摆正）、invert、compress_images、max_side、quality、image_format=jpeg/png、photo_date_watermark、print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"）、orientation/paper_size（仅 A4）/paper_type/media_source、number_up、watermark_text、mirror、sides/duplex、color（默认 false 黑白，彩色务必 color=true）。多张图片逐张调用。返回含 convertedFrom 与 localProcessing。详见 print_guide。`,
     inputSchema: {
       type: 'object',
       properties: {
+        file_id: {
+          type: 'string',
+          description:
+            `方案①：通过 POST /upload（multipart 字段 file，带 Authorization: Bearer <token>）上传后得到的 file_id；有效期 ${UPLOAD_TTL_LABEL}，可直接用于打印，避免在 MCP JSON 里传大段 base64`,
+        },
         url: {
           type: 'string',
-          description: '方案①：文件直链（http/https），网关服务端下载后打印（≤50MB，90s 超时；不适用于 HTML 网页）',
+          description: '方案②：文件直链（http/https），网关服务端下载后打印（≤50MB，90s 超时；不适用于 HTML 网页）',
         },
         content_base64: {
           type: 'string',
           description:
-            '方案②：文件字节的 base64（可带 data:...;base64, 前缀）；使用本方案必须同时提供 filename（含正确扩展名），解码后 ≤50MB',
+            '方案③：文件字节的 base64（可带 data:...;base64, 前缀）；使用本方案必须同时提供 filename（含正确扩展名），解码后 ≤50MB',
         },
         file_path: {
           type: 'string',
-          description: '方案③：网关所在机器的本机文件路径（支持 ~）；仅同机/可直接访问该文件系统时可用，≤50MB',
+          description: '方案④：网关所在机器的本机文件路径（支持 ~）；仅同机/可直接访问该文件系统时可用，≤50MB',
         },
         filename: {
           type: 'string',
           description:
-            '文件名，用于判定类型和显示在历史中。content_base64 方案必填且必须带正确扩展名（如 report.pdf、photo.jpg）；url/file_path 方案可省略',
+            '文件名，用于判定类型和显示在历史中。content_base64 方案必填且必须带正确扩展名（如 report.pdf、photo.jpg）；file_id/url/file_path 方案可省略（仅覆盖显示名）',
         },
         printer: { type: 'string', description: '打印机名称或 URI；不传且只有一台打印机时自动使用该打印机' },
         ...printOptionProps,
@@ -1925,15 +2018,21 @@ async function callTool(name, args, authCtx, req) {
       return submitPrint(args.printer, blob, fname, args);
     }
     case 'print_file': {
+      const hasFileId = typeof args.file_id === 'string' && args.file_id.trim();
       const hasUrl = typeof args.url === 'string' && args.url.trim();
       const hasB64 = typeof args.content_base64 === 'string' && args.content_base64.trim();
       const hasPath = typeof args.file_path === 'string' && args.file_path.trim();
-      const sources = [hasUrl, hasB64, hasPath].filter(Boolean).length;
-      if (sources !== 1) throw new Error('请提供 url、content_base64、file_path 三者之一（且只能一个）');
+      const sources = [hasFileId, hasUrl, hasB64, hasPath].filter(Boolean).length;
+      if (sources !== 1) throw new Error('请提供 file_id、url、content_base64、file_path 四者之一（且只能一个）');
       let buf;
       let filename = typeof args.filename === 'string' && args.filename.trim() ? args.filename.trim() : '';
       let mime = '';
-      if (hasUrl) {
+      if (hasFileId) {
+        const up = loadUploadedFile(args.file_id.trim());
+        buf = up.buf;
+        mime = up.mime || '';
+        if (!filename) filename = up.filename || `file-${Date.now()}`;
+      } else if (hasUrl) {
         const f = await fetchUrlBuffer(args.url.trim());
         buf = f.buf;
         mime = f.contentType || '';
@@ -2222,8 +2321,8 @@ async function processJsonRpc(req, msg, sessionIdRef) {
             '【核心原则】调用方只需提交原始文件和打印需求（份数、页码、旋转、缩放、反色、日期水印、压缩、格式转换等）；所有文档解析、格式转换、图片处理、PDF 页码抽取与缩放均由网关本机完成，不要在远端预处理或转换文件。\n' +
             '【认证】首次调用 login(username, password) 提交 cups-web 账号和密码（username 默认 admin），返回长期 token（仅显示一次）；后续请求头带 Authorization: Bearer <token> 永久免密，当前会话也免密。已认证时不要重复 login。\n' +
             '【推荐顺序】login（未认证时）→ 多台或不确定时 list_printers 取打印机名称/URI → 需要非默认纸张/纸张类型/纸盒时 get_printer_options → print_text / print_file / print_url → list_jobs 或 list_print_history 查进度，cancel_job 取消。所有参数都有默认值，只传需要的，不要传空字符串或 null。\n' +
-            '【按内容选工具】纯文字用 print_text（文字放 text，无需上传）；文件/图片用 print_file（url / content_base64 / file_path 三选一，必须且只能一个，每次一个文件，多张图片逐张调用）；网页用 print_url（HTML 用本机无头 Edge 渲染为 PDF；文件直链走同一本机处理管线）；重打历史用 reprint(record_id)。\n' +
-            '【上传方案】url=公网可访问直链（网关下载，≤50MB，90s 超时）；content_base64=文件字节 base64（必须同时给带正确扩展名的 filename，可带 data URL 前缀，解码后≤50MB，请求体≤80MB）；file_path=网关所在机器本机路径（支持 ~，仅同机/共享文件系统时可用）。\n' +
+            '【按内容选工具】纯文字用 print_text（文字放 text，无需上传）；文件/图片用 print_file（file_id / url / content_base64 / file_path 四选一，必须且只能一个，每次一个文件，多张图片逐张调用）；网页用 print_url（HTML 用本机无头 Edge 渲染为 PDF；文件直链走同一本机处理管线）；重打历史用 reprint(record_id)。\n' +
+            `【上传方案】file_id=先 POST /upload（与 MCP 同源，请求头 Authorization: Bearer <token>，multipart 字段 file）换取，再用 print_file(file_id=...)，推荐大文件、有效期 ${UPLOAD_TTL_LABEL}；url=公网可访问直链（网关下载，≤50MB，90s 超时）；content_base64=文件字节 base64（必须同时给带正确扩展名的 filename，可带 data URL 前缀，解码后≤50MB，请求体≤80MB）；file_path=网关所在机器本机路径（支持 ~，仅同机/共享文件系统时可用）。\n` +
             '【支持格式】图片 .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif；.pdf；本机转 PDF 的 .html .htm .xhtml、.svg、.md/.markdown、.csv、.txt/.text/.log、.rtf/.rtfd、.doc/.docx/.odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。转换后支持 page_range/page_set 与百分比缩放。\n' +
             '【打印参数】copies（份数）；page_range="1-3,5"；page_set=all/even/odd/even-reverse；rotation（仅图片，顺时针任意角度，如 90、-15、37.5，自动先按 EXIF 摆正）；invert；compress_images；max_side；quality(1–100)；image_format=jpeg/png；photo_date_watermark（EXIF 日期水印）；print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"，图片缩小留白居中，PDF/文档内容缩放居中）；orientation=auto/portrait/landscape（页面/纸张方向，非旋转图片）；paper_size（本机打印机仅支持 A4，省略或传 "A4"）；paper_type（plain/photo 等）；media_source；number_up；watermark_text；mirror；sides/duplex；color（默认 false 黑白！彩色务必 color=true）。\n' +
             '【返回含义】打印返回含 ok、jobId、pages、sides、isColor、copies，以及 convertedFrom（原始文件名）和 localProcessing（本机处理步骤）；jobId 仅代表已入队（IPP 已接受），不代表已物理打印完成；用 list_jobs / get_printer_status 查看是否卡住或缺纸。\n' +
@@ -2292,6 +2391,114 @@ async function processJsonRpc(req, msg, sessionIdRef) {
   } catch (e) {
     log('rpc error:', e.message);
     return replyError(-32603, `Internal error: ${e.message}`);
+  }
+}
+
+// ---------------- POST /upload ----------------
+
+function cleanUploadFilename(name) {
+  let s = String(name || '').trim();
+  if (!s) return '';
+  try {
+    s = decodeURIComponent(s);
+  } catch {}
+  s = s.replace(/\\/g, '/');
+  s = path.basename(s);
+  s = s.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return s;
+}
+
+async function handleUpload(req, res) {
+  const send = (code, obj) => {
+    if (!res.headersSent) {
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    }
+    res.end(JSON.stringify(obj));
+  };
+  try {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8', Allow: 'POST' });
+      res.end(JSON.stringify({ ok: false, error: '仅支持 POST' }));
+      return;
+    }
+    const auth = checkAuth(req);
+    if (!auth.ok) {
+      send(401, {
+        ok: false,
+        error: auth.invalidToken ? 'token 无效' : '未认证：请携带请求头 Authorization: Bearer <token>',
+      });
+      return;
+    }
+    const raw = await readBody(req, MAX_REQUEST_BYTES);
+    const ct = String(req.headers['content-type'] || '');
+    const u = new URL(req.url || '/', 'http://localhost');
+    let buf;
+    let filename = '';
+    let mime = '';
+    if (/^multipart\/form-data/i.test(ct)) {
+      let form;
+      try {
+        form = await new Response(raw, { headers: { 'content-type': ct } }).formData();
+      } catch {
+        send(400, { ok: false, error: 'multipart/form-data 解析失败' });
+        return;
+      }
+      let file = form.get('file');
+      if (!file || typeof file === 'string') {
+        for (const [, v] of form.entries()) {
+          if (v && typeof v !== 'string' && typeof v.arrayBuffer === 'function') {
+            file = v;
+            break;
+          }
+        }
+      }
+      if (!file || typeof file === 'string') {
+        send(400, { ok: false, error: 'multipart 请求缺少文件字段（表单字段名应为 file）' });
+        return;
+      }
+      buf = Buffer.from(await file.arrayBuffer());
+      const formName = form.get('filename');
+      filename = cleanUploadFilename(
+        (typeof formName === 'string' ? formName : '') || file.name || u.searchParams.get('filename') || ''
+      );
+      mime = String(file.type || '').split(';')[0].trim().toLowerCase();
+    } else {
+      buf = raw;
+      filename = cleanUploadFilename(u.searchParams.get('filename') || req.headers['x-filename'] || '');
+      mime = ct.split(';')[0].trim().toLowerCase();
+      if (!filename) {
+        send(400, {
+          ok: false,
+          error: '请使用 multipart/form-data 上传（字段 file），或非 multipart 时通过 ?filename=xxx 指定文件名',
+        });
+        return;
+      }
+    }
+    if (!filename) filename = `upload-${Date.now()}`;
+    if (!buf || buf.length === 0) {
+      send(400, { ok: false, error: '文件内容为空' });
+      return;
+    }
+    if (buf.length > MAX_FETCH_BYTES) {
+      send(413, { ok: false, error: `文件过大（${buf.length} 字节），上限 ${MAX_FETCH_BYTES} 字节` });
+      return;
+    }
+    if (!mime || mime === 'application/octet-stream') mime = mimeFromFilename(filename, 'application/octet-stream');
+    const meta = saveUploadedFile(buf, filename, mime);
+    send(200, {
+      ok: true,
+      file_id: meta.file_id,
+      filename: meta.filename,
+      mime: meta.mime,
+      size: meta.size,
+      created_at: meta.created_at,
+      expires_at: meta.expires_at,
+      usage: `随后调用 print_file 时传 file_id="${meta.file_id}" 即可（与 url/content_base64/file_path 互斥）`,
+    });
+  } catch (e) {
+    log('upload error:', e.message);
+    const tooBig = e.message === '请求体过大';
+    send(tooBig ? 413 : 500, { ok: false, error: tooBig ? `请求体过大，上限 ${MAX_REQUEST_BYTES} 字节` : e.message });
   }
 }
 
@@ -2418,6 +2625,10 @@ const server = http.createServer((req, res) => {
     handleMcp(req, res);
     return;
   }
+  if (pathname === '/upload' || pathname === '/upload/') {
+    handleUpload(req, res);
+    return;
+  }
   proxyToCupsWeb(req, res);
 });
 
@@ -2425,7 +2636,8 @@ server.requestTimeout = 300000;
 server.headersTimeout = 65000;
 
 server.listen(PORT, '0.0.0.0', () => {
-  log(`listening on 0.0.0.0:${PORT}; /mcp -> MCP, others -> ${CUPSWEB_URL}; state=${STATE_FILE}`);
+  cleanupExpiredUploads();
+  log(`listening on 0.0.0.0:${PORT}; /mcp -> MCP, /upload -> file upload (${UPLOAD_DIR}), others -> ${CUPSWEB_URL}; state=${STATE_FILE}`);
 });
 
 process.on('SIGTERM', () => {

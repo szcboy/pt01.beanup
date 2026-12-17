@@ -12,8 +12,9 @@
 AI Agent ──HTTPS──▶ 反向代理 (pt01.beanup.com)
                         │
                         ▼ 本机 1180 (server.mjs, 零依赖 Node)
-                   ├── /mcp  → MCP 协议（认证、工具调用、本机文档/图片/PDF 处理）
-                   └── 其它  → 透明反代到 127.0.0.1:1181 (cups-web)
+                   ├── /mcp    → MCP 协议（认证、工具调用、本机文档/图片/PDF 处理）
+                   ├── /upload → 文件提交 API（需 Bearer token，返回 file_id 供 print_file 使用）
+                   └── 其它    → 透明反代到 127.0.0.1:1181 (cups-web)
 ```
 
 - `server.mjs`：零依赖 Node 网关，实现 MCP JSON-RPC 2.0、工具集、认证与状态持久化，以及**本机文档/图片/PDF 处理管线**。
@@ -60,7 +61,7 @@ server {
     listen 443 ssl;
     server_name pt01.beanup.com;
 
-    # 大文件上传（base64 文件经 MCP 传入，建议 ≥ 80m）
+    # 大文件上传（/upload 或 base64 经 MCP 传入，建议 ≥ 100m）
     client_max_body_size 100m;
 
     location / {
@@ -104,7 +105,7 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 你已接入一个打印 MCP 服务。使用前先调用 print_guide 工具获取打印规则，并遵守以下原则：
 1. 若尚未认证，先调用 login(username, password)（账号密码由用户单独提供），返回的 mcp_ token 只显示一次，请保存并写入 MCP 请求头 Authorization: Bearer <token>。
 2. 你只需提交原始文件和打印需求（份数 copies、页码范围 page_range、奇偶页 page_set、图片旋转 rotation、缩放 print_scaling、反色 invert、压缩 compress_images/max_side/quality、日期水印 photo_date_watermark、格式转换 image_format 等），不要先在本机用 sips/ImageMagick/Pillow/LibreOffice 等工具解析、转换或编辑文件。
-3. 文件用 print_file 上传：url / content_base64 / file_path 三选一，必须且只能一个；用 content_base64 时必须同时提供带正确扩展名的 filename。网页用 print_url，纯文字用 print_text。
+3. 文件用 print_file 上传：file_id / url / content_base64 / file_path 四选一，必须且只能一个。推荐先用 POST https://pt01.beanup.com/upload（Authorization: Bearer <token>，multipart 字段名 file）上传原文件拿到 file_id，再调用 print_file(file_id=...)，避免把大文件转成 base64 塞进 MCP 请求；用 content_base64 时必须同时提供带正确扩展名的 filename。网页用 print_url，纯文字用 print_text。
 4. 所有文档转换、图片处理、PDF 抽页与缩放均由打印服务端本机完成。返回中的 convertedFrom 是转换前的原始文件名，localProcessing 是本机实际执行的处理步骤。
 5. 注意默认值：color 默认 false（黑白），打印彩色内容必须显式传 color=true；所有参数只传需要覆盖默认值的项，不要传空字符串或 null。
 6. 多张图片请逐张调用 print_file；多图拼版（每页 2/4/6/9 张）需在 cups-web 网页端提交。
@@ -117,17 +118,58 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 | 打印类型 | 工具 | 文件如何提供 | 说明 |
 | --- | --- | --- | --- |
 | 纯文本 | `print_text` | `text` 字符串 | 无需上传文件；网关生成 UTF-8 文本文件后打印 |
-| 文件（PDF、图片、文档、表格/演示、OFD 等） | `print_file` | `url` / `content_base64` / `file_path` 三选一 | 直接传原始文件 + 打印需求，网关本机自动转换/处理 |
+| 文件（PDF、图片、文档、表格/演示、OFD 等） | `print_file` | `file_id` / `url` / `content_base64` / `file_path` 四选一 | 推荐先 `POST /upload` 拿 `file_id`；直接传原始文件 + 打印需求，网关本机自动转换/处理 |
 | 网页或网络链接 | `print_url` | `url` | HTML 网页用本机无头 Edge 渲染为 PDF；文件直链按类型走本机处理管线 |
 | 历史文件 | `reprint` | `record_id` | 复用服务端已保存的文件，无需重新上传 |
 
-`print_file` 的三种上传方案（必须且只能给一个）：
+`print_file` 的四种上传方案（必须且只能给一个）：
 
-1. **`url`**：公网可访问的文件直链（http/https），网关服务端下载后提交；单文件 ≤50MB，下载超时 90s；不适用于 HTML 网页（网页请用 `print_url`）。
-2. **`content_base64`**：文件字节的 base64（支持 `data:...;base64,` 前缀），**必须同时提供带正确扩展名的 `filename`**（如 `report.pdf`、`photo.jpg`）；解码后 ≤50MB；HTTP 请求体上限 80MB（base64 约为原文件 1.33 倍）。**直接把原文件编码上传即可，无需在远端转换或处理。**
-3. **`file_path`**：网关所在机器的本机路径（支持 `~`），仅当 Agent 与网关同机或能访问该文件系统时可用；≤50MB；文件名默认取 basename。
+1. **`file_id`（推荐，适合外网/大文件）**：先调用 `POST /upload` 上传原文件，拿到 `file_id`（`up_` 开头）后传给 `print_file`。因网关的 MCP 与 `/upload` 同一公网入口（如 `https://pt01.beanup.com`），外网 Agent 无需公网文件直链、也无需在 MCP JSON 里塞大段 base64。详见下方“文件提交 API”。
+2. **`url`**：公网可访问的文件直链（http/https），网关服务端下载后提交；单文件 ≤50MB，下载超时 90s；不适用于 HTML 网页（网页请用 `print_url`）。
+3. **`content_base64`**：文件字节的 base64（支持 `data:...;base64,` 前缀），**必须同时提供带正确扩展名的 `filename`**（如 `report.pdf`、`photo.jpg`）；解码后 ≤50MB；HTTP 请求体上限 80MB（base64 约为原文件 1.33 倍）。**直接把原文件编码上传即可，无需在远端转换或处理。**
+4. **`file_path`**：网关所在机器的本机路径（支持 `~`），仅当 Agent 与网关同机或能访问该文件系统时可用；≤50MB；文件名默认取 basename。
 
-通用限制：单文件 ≤50MB；MCP 请求体 ≤80MB；打印提交超时 300s；返回 `jobId` 仅表示已进入打印队列，可用 `list_jobs` / `list_print_history` 查询进展。
+通用限制：单文件 ≤50MB；MCP/上传请求体 ≤80MB；打印提交超时 300s；返回 `jobId` 仅表示已进入打印队列，可用 `list_jobs` / `list_print_history` 查询进展。
+
+### 文件提交 API：`POST /upload`
+
+与 MCP 同源、同 token 认证，用于在 MCP 之外提交原始文件。上传成功后返回 `file_id`，在有效期内可重复用于 `print_file(file_id=...)`。
+
+- 地址：`https://pt01.beanup.com/upload`
+- 认证（二选一）：`Authorization: Bearer <mcp_ token>`，或 `Mcp-Session-Id: <已认证会话 ID>`；未认证返回 `401`
+- 支持两种请求体：
+  1. **`multipart/form-data`**（推荐）：文件字段名 `file`；可额外传 `filename` 表单字段覆盖显示文件名（默认取上传文件名）
+  2. **非 multipart 原始字节**：请求体直接放文件内容，并必须通过 `?filename=report.pdf` 或请求头 `X-Filename: report.pdf` 指定文件名
+- 响应 `200` 示例：
+
+```json
+{
+  "ok": true,
+  "file_id": "up_8f3c...",
+  "filename": "report.pdf",
+  "mime": "application/pdf",
+  "size": 123456,
+  "created_at": "2026-12-17T07:40:46.650Z",
+  "expires_at": "2026-12-17T08:40:46.650Z",
+  "usage": "随后调用 print_file 时传 file_id=\"up_8f3c...\" 即可（与 url/content_base64/file_path 互斥）"
+}
+```
+
+- 有效期：默认 1 小时（由 `UPLOAD_TTL_MS` 配置，最小 1 分钟）；过期或不存在时 `print_file` 会返回中文错误，重新上传即可；过期文件会自动清理。
+- 限制：单文件 ≤50MB；请求体 ≤80MB；空文件返回 `400`；仅支持 `POST`（其他方法 `405`）。
+- 文件名为 `filename` 中的 basename，自动去除路径和控制字符；MIME 缺失或 `application/octet-stream` 时按扩展名推断。**仍须保留正确扩展名。**
+- 存储：`UPLOAD_DIR`（默认系统临时目录下的 `cups-mcp-uploads`），目录权限 `0700`、文件权限 `0600`。
+
+curl 示例：
+
+```bash
+curl -sS -H "Authorization: Bearer $MCP_TOKEN" \
+  -F "file=@report.pdf" \
+  https://pt01.beanup.com/upload
+
+# 拿到 file_id 后，通过 MCP 调用 print_file：
+# { "name": "print_file", "arguments": { "file_id": "up_...", "copies": 2, "page_range": "1-3" } }
+```
 
 ### 支持格式与本机处理方式
 
@@ -254,7 +296,7 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 | `get_printer_status` | 查询打印机实时状态（不传 printer 则查全部） |
 | `get_printer_options` | 查询指定打印机的驱动选项（纸张尺寸/类型/纸盒合法取值） |
 | `print_text` | 打印纯文本（text） |
-| `print_file` | 打印文件：`url` / `content_base64` / `file_path` 三选一；原始文件 + 打印需求，解析/转换/图片处理全部本机完成 |
+| `print_file` | 打印文件：`file_id` / `url` / `content_base64` / `file_path` 四选一（推荐 `POST /upload` 拿 `file_id`）；原始文件 + 打印需求，解析/转换/图片处理全部本机完成 |
 | `print_url` | 打印网页或链接：HTML 用无头 Edge 转 PDF，文件直链走本机处理管线 |
 | `list_jobs` | 查看当前打印队列中未完成的任务 |
 | `cancel_job` | 取消指定任务（`job_id` + `printer` 或 `printer_uri`） |
@@ -279,6 +321,8 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 | `STATE_FILE` | 与 `server.mjs` 同目录的 `state.json` | 状态文件（密钥、token hash、会话） |
 | `ADMIN_USERNAME` | `admin` | 首次登录使用的 cups-web 用户名 |
 | `EDGE_BIN` | `/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge` | 无头 Edge 可执行文件路径（HTML/SVG/Markdown/CSV/TXT/Word/RTF 转 PDF 依赖） |
+| `UPLOAD_DIR` | 系统临时目录下 `cups-mcp-uploads` | `POST /upload` 临时文件存储目录（建议用持久且仅本用户可读的目录） |
+| `UPLOAD_TTL_MS` | `3600000`（1 小时） | 上传文件有效期的毫秒数，最小 `60000`（1 分钟）；过期自动清理 |
 
 ## 目录
 
@@ -290,5 +334,6 @@ deploy/install.sh     macOS 一键安装脚本（LaunchAgent）
 ## 安全提示
 
 - `state.json` 含 cups-web API Key 明文与 token hash，已加入 `.gitignore`，请勿提交或外泄。
+- `POST /upload` 与 MCP 共用 token 认证；上传文件仅存于 `UPLOAD_DIR`（目录 `0700`、文件 `0600`），默认 1 小时后自动清理。
 - cups-web 仅监听 `127.0.0.1:1181`，不要直接暴露到公网。
 - 对外务必使用 HTTPS，并妥善保管 MCP token。
