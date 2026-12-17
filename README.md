@@ -97,7 +97,7 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 | --- | --- | --- | --- |
 | 纯文本 | `print_text` | `text` 字符串 | 无需上传文件；网关生成 UTF-8 文本文件（默认 `print-text-<时间戳>.txt`）后打印 |
 | 文档/文件（PDF、Office doc/xls/ppt/docx/xlsx/pptx、OFD、TXT/MD/CSV） | `print_file` | `url` / `content_base64` / `file_path` 三选一 | 见下方三种方案 |
-| 图片（png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff） | `print_file` | `url` / `content_base64` / `file_path` 三选一 | 每次调用一个文件，多张逐张调用；`content_base64` 必须带扩展名的 `filename` |
+| 图片（png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff） | `print_file` | `url` / `content_base64` / `file_path` 三选一 | 每次调用一张，多张逐张调用；`content_base64` 必须带扩展名的 `filename`；支持旋转、缩放、方向等（见下节） |
 | 网页 | `print_url` | `url` | HTML 自动用网关本机无头 Edge 转 PDF（超时 90s）；PDF/图片/Office 等直链直接提交 |
 | 历史文件 | `reprint` | `record_id` | 复用服务端已保存的文件，无需重新上传 |
 
@@ -110,6 +110,29 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 类型判定：优先按响应 `Content-Type`，其次按 `filename` 扩展名映射 MIME（`.pdf .txt .md .csv .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .doc .docx .xls .xlsx .ppt .pptx .ofd`）。缺少正确扩展名可能导致后端无法识别。
 
 通用限制：单文件 ≤50MB；MCP 请求体 ≤80MB；打印提交超时 300s；返回 `jobId` 仅表示已进入打印队列，可用 `list_jobs` / `list_print_history` 查询进展。
+
+### 图片打印：旋转、缩放与方向
+
+图片由 cups-web 先按以下参数渲染成 PDF 再送 CUPS，因此有“图片旋转”和“页面方向”两个独立概念：
+
+| 参数 | 取值 | 说明 |
+| --- | --- | --- |
+| `rotation` | `0` / `90` / `180` / `270` | **旋转图片内容**，顺时针角度（默认 `0`；`90`=向右转 90°，`180`=倒置） |
+| `orientation` | `auto` / `portrait` / `landscape` | **页面/纸张方向**；默认 `auto`，单图时按图片横竖自动选横/纵向；显式指定则强制纵向/横向 |
+| `paper_size` | 如 `A4`、`Letter`、`4x6`、`5inch` | 纸张/画布尺寸（以驱动支持为准），不传用打印机默认；照片纸可配 `paper_type=photo` |
+| `print_scaling` | `fit` / `fill` / `auto` / `none` / 纯数字字符串 `"10"`–`"400"` | 缩放方式，见下 |
+| `invert` | `true` / `false` | 反色（负片） |
+| `compress_images` | `true` / `false` | 打印前压缩图片（大图可按长边缩小并降低 JPEG 质量） |
+| `photo_date_watermark` | `true` / `false` | 打印 EXIF 拍摄日期水印（无日期则跳过） |
+
+`print_scaling` 说明：
+
+- **`fit`**：完整显示整张图片，保持比例、不裁切，四周可能留白（推荐默认）。
+- **`fill`**：等比放大铺满纸张/内容区，超出部分裁切（类似手机“铺满”）；cups-web 会标记该布局避免 CUPS 二次裁切；是否真正无边距取决于驱动与纸张是否支持无边框。
+- **`auto` / `none`**：交给 CUPS/驱动决定；不传时也使用 CUPS 默认策略。
+- **纯数字百分比**：如 `"80"` 表示 80%，范围 10–400，**不要带 `%`**；`"100"` 等同原尺寸；后端用 Ghostscript 对生成的 PDF 预缩放并居中（cups-web 主机需安装 `gs`，否则忽略并回退默认）。
+
+> 多图排版（每页 2/4/6/9 张，`per_page`）需要一次提交多张图片。MCP 的 `print_file` 每次只提交一张（每页 1 张）；如需多图拼版，请在 cups-web 网页端提交，或对历史多图照片记录使用 `reprint` 覆盖 `per_page`。`reprint` 同样可覆盖 `compress_images`、`invert`、`photo_date_watermark`，但旋转角度沿用原记录。
 
 ## MCP 工具
 
@@ -127,9 +150,11 @@ cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 
 | `list_jobs` | 查看当前打印队列中未完成的任务 |
 | `cancel_job` | 取消指定任务（`job_id` + `printer` 或 `printer_uri`） |
 | `list_print_history` | 查看打印历史（`limit`、`start`、`end`） |
-| `reprint` | 重打历史记录（`record_id`，可覆盖份数、纸张、双面等参数） |
+| `reprint` | 重打历史记录（`record_id`，可覆盖份数、纸张、双面等参数及图片压缩/反色/每页张数/日期水印） |
 
 通用打印选项（多数打印工具可用）：`copies`、`duplex`、`sides`、`color`、`orientation`、`paper_size`、`paper_type`、`media_source`、`print_scaling`、`page_range`、`page_set`、`mirror`、`number_up`、`page_border`、`watermark_text`、`allow_font_fallback`。
+
+图片专用选项（仅图片生效）：`rotation`、`invert`、`compress_images`、`photo_date_watermark`。
 
 ## 环境变量
 

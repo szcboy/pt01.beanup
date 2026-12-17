@@ -302,11 +302,27 @@ function appendPrintOptions(form, args) {
       form.append(key, String(args[key]));
     }
   }
+  if (args.rotation !== undefined && args.rotation !== null && args.rotation !== '') {
+    const rotation = Number(args.rotation);
+    if (![0, 90, 180, 270].includes(rotation)) {
+      throw new Error('rotation 仅支持 0、90、180、270（度）');
+    }
+    // 后端图片接口的字段名是 rotations（CSV，需与图片数量一致）；单图直接传一个角度
+    form.append('rotations', String(rotation));
+  }
   if (args.driver_options !== undefined && args.driver_options !== null) {
     const v = typeof args.driver_options === 'string' ? args.driver_options : JSON.stringify(args.driver_options);
     if (v) form.append('driver_options', v);
   }
-  for (const boolKey of ['duplex', 'color', 'mirror', 'allow_font_fallback']) {
+  for (const boolKey of [
+    'duplex',
+    'color',
+    'mirror',
+    'allow_font_fallback',
+    'invert',
+    'compress_images',
+    'photo_date_watermark',
+  ]) {
     if (args[boolKey] !== undefined && args[boolKey] !== null) {
       form.append(boolKey, args[boolKey] ? 'true' : 'false');
     }
@@ -456,11 +472,34 @@ const printOptionProps = {
     description: '单双面及翻页方向，优先级高于 duplex',
   },
   color: { type: 'boolean', description: '是否彩色打印（默认 false，黑白）' },
-  orientation: { type: 'string', enum: ['auto', 'portrait', 'landscape'], description: '纸张方向，默认 auto' },
-  paper_size: { type: 'string', description: '纸张尺寸，如 A4、Letter；不传使用打印机默认' },
-  paper_type: { type: 'string', description: '纸张类型，如 plain、photo' },
+  orientation: {
+    type: 'string',
+    enum: ['auto', 'portrait', 'landscape'],
+    description:
+      '页面方向，默认 auto。图片场景：单图且 auto 时按图片横竖自动选择页面方向；portrait/landscape 强制纵向/横向（纸张方向，不是旋转图片本身）',
+  },
+  paper_size: { type: 'string', description: '纸张/画布尺寸，如 A4、Letter、4x6、5inch 等（依打印机驱动支持）；不传使用打印机默认' },
+  paper_type: { type: 'string', description: '纸张类型，如 plain、photo（照片纸）' },
   media_source: { type: 'string', description: '进纸来源/纸盒' },
-  print_scaling: { type: 'string', description: '缩放方式：fit/fill/auto/none 或百分比数字' },
+  print_scaling: {
+    type: 'string',
+    description:
+      '缩放方式：fit=完整适应纸张（保持比例，可能留白）；fill=铺满纸张（保持比例，超出部分裁切，图片会按内容区铺满且避免 CUPS 二次裁切）；auto/none=交给 CUPS 处理；也可传纯数字百分比字符串 "10"–"400"（如 "80" 表示 80%，不要带 %，100 为原尺寸；由后端用 Ghostscript 预缩放并居中，需安装在 cups-web 主机）',
+  },
+  rotation: {
+    type: 'integer',
+    enum: [0, 90, 180, 270],
+    description: '仅图片：顺时针旋转角度（0=不旋转，90=顺时针 90°，180=倒置，270=顺时针 270°），默认 0',
+  },
+  invert: { type: 'boolean', description: '仅图片：是否反色（负片效果），默认 false' },
+  compress_images: {
+    type: 'boolean',
+    description: '仅图片：打印前压缩图片（超大图按长边等比缩小并降低 JPEG 质量，减少处理与传输开销），默认 false',
+  },
+  photo_date_watermark: {
+    type: 'boolean',
+    description: '仅图片：是否在照片上打印拍摄日期水印（取 EXIF 拍摄日期，无日期则跳过），默认 false',
+  },
   page_range: { type: 'string', description: '页码范围，如 "1-3,5"' },
   page_set: { type: 'string', enum: ['all', 'even', 'odd', 'even-reverse'], description: '奇偶页打印' },
   mirror: { type: 'boolean', description: '是否镜像打印' },
@@ -490,8 +529,24 @@ MCP 入口：POST <MCP服务地址>/mcp（Streamable HTTP，JSON-RPC 2.0）
 【三、图片】工具 print_file（.png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff）
 - 同样三种方案任选其一：url / content_base64 / file_path。
 - content_base64 必须带 filename（如 "photo.jpg"）；file_path 自动取文件名与扩展名；url 若路径无扩展名需显式传 filename。
-- 每次调用打印一个图片文件；多张图片请逐张调用（可各自设置打印参数）。
-- 图片按原文件交给 cups-web 图片打印流程，可用通用选项：copies、orientation、paper_size、color、media_source、print_scaling 等。
+- 每次调用打印一个图片文件；多张图片请逐张调用（可各自设置旋转/缩放/方向等参数）。
+- 处理流程：cups-web 会先把图片按下列参数渲染成 PDF（图片排版），再交给 CUPS 打印。
+- 旋转（rotation，仅图片）：0（默认）、90、180、270，单位度，顺时针旋转（90=向右转 90°，180=倒置，270=顺时针 270°）。
+  注意：rotation 是旋转图片内容；orientation 是选择纸张/画布方向，二者独立。
+- 方向（orientation，默认 auto）：单张图片且 auto 时按图片横竖自动选择页面横/纵向；portrait=纵向；landscape=横向。
+- 纸张/画布（paper_size）：如 A4、Letter、4x6、5inch 等（以打印机驱动支持为准）；不传用打印机默认。照片纸可配合 paper_type=photo。
+- 缩放（print_scaling）：
+  * fit：完整显示整张图片，保持比例，不裁切，四周可能留白（默认推荐）。
+  * fill：等比放大铺满纸张/内容区，保持比例，超出部分会被裁切（类似手机“铺满”）；cups-web 会标记该布局，避免 CUPS 二次裁切；是否真正无边距取决于打印机驱动与纸张支持。
+  * auto / none：交给 CUPS/驱动处理（按打印机默认缩放策略）。
+  * 自定义百分比：传纯数字字符串，如 "80" 表示 80%，范围 10–400，不要带 %；100 等同原尺寸；后端用 Ghostscript 对生成的 PDF 预缩放并居中（cups-web 主机需安装 gs，未安装则回退默认）。
+  * 不传 print_scaling：使用 CUPS 默认缩放策略。
+- 其他图片选项：
+  * invert=true：反色（负片）。
+  * compress_images=true：打印前压缩图片（大图/照片体积大时启用）。
+  * photo_date_watermark=true：在照片上打印拍摄日期水印（来自 EXIF 日期）。
+  * 通用选项同样可用：copies、color（彩色需显式 true，默认黑白）、media_source、watermark_text 等。
+- 多图排版限制：每页多张（per_page = 1/2/4/6/9）需要一次提交多张图片，print_file 每次只提交一张，因此单图保持每页 1 张；如需多图排版，可在 cups-web 网页端提交，或对历史多图记录用 reprint 覆盖每页张数。
 
 【四、网页与任意链接】工具 print_url
 - 传入 http/https URL，网关先请求判定类型：
@@ -578,7 +633,7 @@ const TOOLS = [
   {
     name: 'print_file',
     description:
-      '打印单个文件（PDF、Office doc/docx/xls/xlsx/ppt/pptx、图片、TXT/MD/CSV、OFD 等）。上传方案三选一（只能给一个）：① url=公网可访问的文件直链，网关服务端下载（≤50MB，超时90s；不会把 HTML 转 PDF，网页请用 print_url）；② content_base64=文件字节 base64，必须同时给 filename（含扩展名，可带 data URL 前缀；解码后≤50MB，HTTP 请求体≤80MB）；③ file_path=网关所在机器的本机路径（支持 ~，仅 Agent 与网关同机/可访问该文件系统时可用，≤50MB）。图片同样走这三种方案，每次一个文件。详细说明可调用 print_guide。',
+      '打印单个文件（PDF、Office doc/docx/xls/xlsx/ppt/pptx、图片、TXT/MD/CSV、OFD 等）。上传方案三选一（只能给一个）：① url=公网可访问的文件直链，网关服务端下载（≤50MB，超时90s；不会把 HTML 转 PDF，网页请用 print_url）；② content_base64=文件字节 base64，必须同时给 filename（含扩展名，可带 data URL 前缀；解码后≤50MB，HTTP 请求体≤80MB）；③ file_path=网关所在机器的本机路径（支持 ~，仅 Agent 与网关同机/可访问该文件系统时可用，≤50MB）。图片同样走这三种方案，每次一个文件；图片额外支持 rotation=0/90/180/270（顺时针旋转）、orientation=auto/portrait/landscape（页面方向）、paper_size（纸张/画布）、print_scaling=fit（完整留白）/fill（铺满裁切）/纯数字百分比 "10"–"400"（如 "80"，不要带 %）、invert、compress_images、photo_date_watermark；多张图片逐张调用。详细说明可调用 print_guide。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -651,7 +706,7 @@ const TOOLS = [
   },
   {
     name: 'reprint',
-    description: '按历史记录重新打印某次打印的文件，可覆盖部分打印参数。',
+    description: '按历史记录重新打印某次打印的文件，可覆盖部分打印参数。图片记录还可覆盖 compress_images、invert、per_page（每页张数）与 photo_date_watermark；图片的旋转角度沿用历史记录中的设置，不能通过重打修改。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -665,13 +720,17 @@ const TOOLS = [
         paper_size: { type: 'string', description: '纸张尺寸' },
         paper_type: { type: 'string', description: '纸张类型' },
         media_source: { type: 'string', description: '进纸来源' },
-        print_scaling: { type: 'string', description: '缩放方式' },
+        print_scaling: { type: 'string', description: '缩放方式（同 print_file：fit/fill/auto/none 或 10–400 纯数字百分比）' },
         page_range: { type: 'string', description: '页码范围' },
         page_set: { type: 'string', enum: ['all', 'even', 'odd', 'even-reverse'] },
         mirror: { type: 'boolean' },
         watermark_text: { type: 'string' },
         number_up: { type: 'integer', enum: [1, 2, 4, 6, 9, 16] },
         page_border: { type: 'string' },
+        compress_images: { type: 'boolean', description: '仅图片记录：是否压缩图片' },
+        invert: { type: 'boolean', description: '仅图片记录：是否反色' },
+        per_page: { type: 'integer', enum: [1, 2, 4, 6, 9], description: '仅图片记录：每页照片张数（多图排版）' },
+        photo_date_watermark: { type: 'boolean', description: '仅图片记录：是否打印拍摄日期水印' },
       },
       required: ['record_id'],
     },
@@ -700,6 +759,10 @@ const REPRINT_FIELD_MAP = {
   watermark_text: 'watermarkText',
   number_up: 'numberUp',
   page_border: 'pageBorder',
+  compress_images: 'compressImages',
+  invert: 'invert',
+  per_page: 'imagesPerPage',
+  photo_date_watermark: 'photoDateWatermark',
 };
 
 async function callTool(name, args, authCtx, req) {
@@ -923,6 +986,7 @@ async function processJsonRpc(req, msg, sessionIdRef) {
             '文件上传方案（不同打印类型）：\n' +
             '• 纯文本：用 print_text，直接把文字放 text 参数，无需上传文件。\n' +
             '• 文档/图片（PDF、Office、TXT、OFD、png/jpg 等）：用 print_file，三种方案三选一——url（公网文件直链，网关服务端下载，≤50MB，90s 超时，不会转 HTML）、content_base64（文件字节 base64，必须同时给带扩展名的 filename，单文件≤50MB、请求体≤80MB）、file_path（网关所在机器本机路径，支持 ~，仅同机/可访问该文件系统时可用）。每次调用一个文件，多张图片逐张调用。\n' +
+            '• 图片旋转/缩放/方向：print_file 打印图片时可用 rotation=0/90/180/270（顺时针旋转图片内容）、orientation=auto/portrait/landscape（页面方向，auto 单图自动横竖）、paper_size（纸张/画布，如 A4、4x6）、print_scaling=fit（完整适应留白）/fill（铺满纸张裁切，避免 CUPS 二次裁切）/auto/none/纯数字百分比 "10"–"400"（如 "80" 即 80%，不带 %）；还可用 invert（反色）、compress_images（压缩）、photo_date_watermark（EXIF 日期水印）。一次调用一张图片，多张请逐张调用；多图每页排版（per_page）需在网页端提交。\n' +
             '• 网页：用 print_url，网关会用本机无头 Edge 把 HTML 渲染成 PDF 再打印；PDF/图片等文件直链直接打印。\n' +
             '• 重打历史文件：用 reprint（record_id），无需重新上传。\n' +
             '详细说明与限制可先调用 print_guide 工具。常用流程：list_printers → print_text / print_file / print_url → list_jobs / list_print_history。',
