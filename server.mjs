@@ -1552,206 +1552,73 @@ const printOptionProps = {
   },
 };
 
-const UPLOAD_GUIDE = `cups-web 打印服务完整指南（MCP）
-入口：POST <MCP服务地址>/mcp（Streamable HTTP，JSON-RPC 2.0）
-工具清单：login、auth_status、print_guide、list_printers、get_printer_status、get_printer_options、print_text、print_file、print_url、list_jobs、cancel_job、list_print_history、reprint
+const UPLOAD_GUIDE = `打印 MCP 服务使用说明
 
-【重要原则：远端只提交文件和打印需求，不要在本机解析或编辑文档/图片】
-- 调用方的 Agent 只需把原始文件（或链接/文本）和打印需求（份数、页码、旋转、缩放、反色、日期水印、压缩、格式转换等）交给本服务。
-- 所有文档解析、格式转换、图片处理、PDF 页码抽取与缩放，全部由 MCP 网关（与打印机同机，macOS + Edge + textutil + 系统图像/PDF 框架）在本地完成；不需要也不建议先用 sips/ImageMagick/Pillow/LibreOffice 预处理，避免重复变换或画质损失。
-- 打印结果中的 convertedFrom 表示本机转换前的原始文件名；localProcessing 数组列出本机实际执行的每一步处理，可用于确认需求是否生效。
+【唯一原则】
+你只需提交原始文件和打印需求（份数、页码、旋转、缩放、反色、水印、压缩、格式转换等）。
+所有文档解析/转换、图片处理、PDF 抽页与缩放都由服务端本机完成，不要在调用方预处理或转换文件。
 
-================================================================
-【一、认证（首次使用必需）】
-- 首次对接：调用 login(password="cups-web 管理员密码", label="可选备注") → 返回 mcp_ 开头的长期 token（只返回一次，请保存）。
-- 之后每次请求在 HTTP 头带：Authorization: Bearer <token>（也兼容 X-MCP-Token: <token>）即可永久免密。
-- login 成功后当前 MCP 会话立即免密；已认证时不要重复调用 login。可用 auth_status 查看是否已认证与可用打印机数量。
-- 未认证时调用打印工具会返回错误，提示先 login 或配置 token。
+【认证】
+首次调用 login(password="cups-web 管理员密码")，返回 mcp_ 开头的长期 token（只显示一次）；之后请求头带 Authorization: Bearer <token> 即可永久免密，当前会话也自动免密。已认证不要重复 login。
 
-================================================================
-【二、推荐调用顺序（照做即可，避免多余尝试）】
-1. 若未认证：login（只需一次）。
-2. 只有一台打印机时 printer 可省略；有多台或不确定时先调用 list_printers 获取名称（name）与 URI，再在打印调用里原样传 printer（名称或 URI 均可，支持模糊匹配名称）。
-3. 需要非默认纸张/纸张类型/纸盒时，调用 get_printer_options(printer) 查看驱动支持的具体取值（paper_size、paper_type、media_source 等）；用默认设置则无需调用。
-4. 调用 print_text / print_file / print_url 提交打印（把原始文件 + 打印需求一次传全，网关本机自动处理）。
-5. 返回 ok、printer、filename、jobId、pages、sides、isColor、copies，以及本机处理信息 convertedFrom、localProcessing。jobId 只代表已进入打印队列（IPP 已接受），不代表已物理打印完成。
-6. 查询进度用 list_jobs（排队/打印中）或 list_print_history（历史，含状态）；取消用 cancel_job(job_id + printer 或 printer_uri)。
-提示：所有参数都有默认值，只传需要的参数；不要传空字符串或 null。
+【使用顺序】
+1. 未认证先 login。
+2. 只有一台打印机时 printer 可省略；多台或不确定时先 list_printers，把名称或 URI 传给 printer。
+3. 需要非默认纸张/纸型/纸盒时先 get_printer_options(printer) 查合法取值。
+4. 提交打印：
+   - 纯文本 → print_text(text)
+   - 文件（PDF/图片/文档等）→ print_file
+   - 网页或链接 → print_url(url)
+   - 重打历史 → reprint(record_id)
+5. 查进度 list_jobs / list_print_history，取消 cancel_job。
 
-================================================================
-【三、按内容类型选择工具（速查表）】
-- 纯文字（便签、小票、临时文本）→ print_text：文字直接放 text，不需要上传文件。
-- 文件（PDF、图片、文档、表格/演示、OFD 等）→ print_file：url / content_base64 / file_path 三选一（必须且只能传一个）。
-- 网页或网络链接 → print_url：HTML 网页用网关本机无头 Edge 渲染为 PDF；文件直链按类型自动走本机处理管线。
-- 重打历史文件 → reprint：传 record_id，无需重新上传。
-- 图片：统一用 print_file（三种上传方案均可，配图片参数即可）；每页多图排版（per_page）MCP 不支持，见第五章。
+【print_file 上传三选一（必须且只能一个）】
+- url：公网可访问的文件直链，服务端下载（≤50MB，90 秒超时）。
+- content_base64：文件 base64，必须同时提供带正确扩展名的 filename（如 report.pdf、photo.jpg）；解码后 ≤50MB，请求体 ≤80MB。
+- file_path：服务端本机路径（支持 ~，仅同机/共享文件系统可用，≤50MB）。
+单文件 ≤50MB；每次一个文件；多张图片逐张调用。
 
-================================================================
-【四、print_file 的三种上传方案与支持格式】
-三种方案必须且只能提供一种：
-1) url（http/https 公网可访问的文件直链）
-   - 网关在服务端下载后提交；单文件 ≤50MB，下载超时 90 秒。
-   - 文件名/类型优先取响应 Content-Type 或 URL 路径；若 URL 无扩展名且响应头无法判断类型，请同时传 filename（含扩展名）。
-   - 需要登录、临时签名、仅内网/localhost 可访问的地址会失败；改用 content_base64 或 file_path。
-   - 打印需要登录或相对资源较多的网页请用 print_url；本地 HTML 文件可用 print_file（网关同样会用 Edge 渲染为 PDF）。
-2) content_base64（文件字节的 base64 字符串）
-   - 必须同时提供 filename 且带正确扩展名（如 "report.pdf"、"photo.jpg"）；支持 data URL 前缀（data:application/pdf;base64,....）。
-   - 解码后单文件 ≤50MB；整个 MCP HTTP 请求体 ≤80MB（base64 体积约为原文件 1.33 倍，请留余量）。
-   - 适合：Agent 本地有文件、既没有公网链接、也无法访问网关文件系统时。直接把原文件编码上传即可，无需转换或处理。
-   - 编码命令：python3 -c "import base64,sys; print(base64.b64encode(open(sys.argv[1],'rb').read()).decode())" photo.jpg
-3) file_path（网关所在机器的本机文件路径）
-   - 支持 ~ 展开（如 "~/Documents/a.pdf"）；单文件 ≤50MB；必须是已存在的普通文件，否则报“文件不存在”。
-   - 文件名默认取 basename。仅当 Agent 与网关同机或共享文件系统时可用；否则请用 content_base64 或 url（不要猜路径）。
+【支持格式（务必保留正确扩展名）】
+- 图片：png jpg jpeg gif webp bmp heic heif tif tiff psd ico jp2 avif（GIF 仅取首帧）
+- PDF：支持本机按 page_range/page_set 抽页与百分比缩放
+- 本机转 PDF：html htm xhtml、svg、md markdown、csv、txt text log、rtf rtfd、doc docx odt（转出后同样支持页码与百分比缩放）
+- 交 cups-web 后端：xls xlsx ppt pptx ofd
+损坏/加密文件会报错；图片无法解码且带处理参数会报错，可改用其他图片或 PDF。
 
-支持格式与处理方式（网关自动识别，无需指定 converter）：
-A) 图片：.png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif
-   - 网关本机解码，自动按 EXIF 方向摆正，再执行 rotation/invert/百分比缩放/压缩/日期水印/格式转换，输出 JPEG 或 PNG。
-   - GIF 仅取第一帧；本机无法解码的图片，若没有显式图片处理需求会原样交给 cups-web；若带了显式图片处理需求则报错提示图片无法解析。
-B) PDF：.pdf
-   - 网关本机读取页数并按 page_range/page_set 抽取重排；百分比 print_scaling 在本机按内容缩放并居中（页面尺寸不变）。
-C) 网关本机转换为 PDF 后打印（转换后同样支持页码抽取与百分比缩放）：
-   - HTML 网页文件：.html .htm .xhtml（本机无头 Microsoft Edge 渲染，可用 file:// 同目录相对资源）
-   - SVG 矢量图：.svg（本机排版居中后 Edge 渲染）
-   - Markdown / CSV / 纯文本：.md .markdown / .csv / .txt .text .log（本机转成排版 HTML 再 Edge 渲染）
-   - Word/RTF/ODT：.rtf .rtfd .doc .docx .odt（本机 textutil 转 HTML 再 Edge 渲染）
-D) 交给本机 cups-web 后端转换：.xls .xlsx .ppt .pptx .ofd（若转换失败或效果不佳，建议提供 PDF 后重试）
-E) 其他未列出格式：尽量先转为 PDF 再上传。
-- 务必保留正确扩展名；加密/需要密码/损坏的文件无法解析会报错。
-- 如需更精确的排版控制，可直接提供 PDF（PDF 是最稳妥的打印格式）。
-限制：单文件 ≤50MB；MCP 请求体 ≤80MB；打印提交超时 300 秒；每次只打印一个文件。
+【打印参数（均有默认值，只传需要覆盖的，勿传空字符串或 null）】
+copies=份数（默认 1）
+color=true/false —— 默认 false 即黑白！彩色内容务必传 color=true
+duplex=true/false；sides=one-sided / two-sided-long-edge / two-sided-short-edge
+orientation=auto / portrait / landscape（页面横竖，不旋转图片）
+paper_size=如 A4、Letter、4x6；paper_type=plain、photo 等；media_source=纸盒
+print_scaling=fit / fill / auto / none，或百分比 "10"–"400"（"80" 或 "80%" 均可）
+  fit=完整显示可能留白；fill=铺满并裁切；百分比：图片为缩到 80% 留白居中，PDF/文档为内容缩放居中；放大铺满用 fill
+page_range="1-3,5"；page_set=all / even / odd / even-reverse
+number_up=1/2/4/6/9/16；page_border；mirror；watermark_text；allow_font_fallback
+图片专用（全部服务端本机执行）：
+  rotation=顺时针任意角度（如 90、-15、37.5，默认 0，会先按 EXIF 自动摆正再旋转）
+  invert=true/false 反色
+  compress_images=true/false 压缩（默认最长边 ≤2400px、JPEG 质量 82）
+  max_side=200–12000 最长边上限；quality=1–100（默认 92，压缩时 82）
+  image_format=jpeg / png（默认 PNG 输入保持 PNG，其余 JPEG）
+  photo_date_watermark=true/false（叠加 EXIF 拍摄日期，无日期跳过）
+rotation 转图片内容，orientation 选纸张横竖，两者独立。
 
-================================================================
-【五、图片打印与图片处理（全部由网关本机处理）】
-5.1 处理流程
-- print_file 每次提交一张图片（支持 .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif；三种上传方案同第四章）。
-- 网关本机先按 EXIF 方向自动摆正，再按传入的图片参数（旋转、反色、百分比缩放、压缩、日期水印、格式转换）一次性处理，输出 JPEG（PNG 输入默认保持 PNG，可用 image_format 指定），随后由本机 cups-web 按方向/纸张/缩放排版成 PDF 并交给 CUPS 打印。
-- 重要默认值：color 默认 false（黑白）！打印彩色照片/彩色图必须显式传 color=true。
-- 多张图片请逐张调用 print_file（可分别设置参数）；每页多图排版（per_page=2/4/6/9）需要一次提交多张，MCP 不支持，可在 cups-web 网页端提交，或对历史多图照片记录用 reprint 覆盖 per_page。
-- 返回中如果本机处理改变了文件名/格式（如 photo.heic 处理为 photo.jpg），会带 convertedFrom: "photo.heic"；localProcessing 列出本机处理步骤。
+【返回】
+ok、printer、filename、jobId、pages、sides、isColor、copies；
+如发生本机转换/处理，另有 convertedFrom（原始文件名）与 localProcessing（处理步骤）。
+jobId 仅代表已入队，不代表已出纸。
 
-5.2 图片处理参数（全部由网关本机执行，直接传原始图片 + 参数即可，不要在远端预处理）
-参数                 取值                               默认        作用
-rotation            任意数字（度）                     0           顺时针旋转图片内容，支持任意角度（如 90、-15、37.5）；本机会先按 EXIF 摆正再旋转。90=向右转 90°，180=倒置，-90/270=逆时针 90°
-orientation         auto / portrait / landscape       auto        页面/纸张方向（不是旋转图片本身）：auto 时单图按图片横竖自动选横/纵向；portrait=纵向；landscape=横向
-paper_size          A4 / Letter / 4x6 / 5inch 等      打印机默认  纸张/画布尺寸，取值依驱动支持（先 get_printer_options 确认）
-paper_type          plain / photo 等                   打印机默认  纸张类型；照片纸可传 photo（依驱动支持）
-media_source        纸盒/进纸来源名                     打印机默认  仅在需要指定纸盒时传
-print_scaling       fit / fill / auto / none / "10"–"400"  默认    缩放方式，详见 5.3
-invert              true / false                       false       反色（负片）
-compress_images     true / false                       false       打印前压缩图片（默认最长边 ≤2400px、JPEG 质量 82）
-max_side            200–12000 整数                     不缩放      按最长边等比缩小到不超过该像素值（不放大）
-quality             1–100 整数                         92（压缩时 82） 输出 JPEG 质量
-image_format        jpeg / png                          PNG 输入保持 PNG，其余 JPEG  本机处理后的输出格式
-photo_date_watermark true / false                      false       叠加拍摄日期水印（取 EXIF 拍摄日期，右下角黄色黑描边；无日期则跳过）
-copies              整数 ≥1                            1           份数
-color               true / false                       false       是否彩色（默认黑白，彩色务必 true）
-watermark_text      任意文字                             无          文字水印（由 cups-web 生成 PDF 后叠加）
-rotation 与 orientation 的区别：rotation 转图片内容；orientation 选纸张/画布横竖，两者独立，可同时使用。
-
-5.3 print_scaling 缩放详解
-- fit：完整显示整张图片，保持比例，不裁切，四周可能留白（想完整看到整张图时用）。
-- fill：等比放大铺满纸张/内容区，保持比例，超出部分会被裁切（类似手机“铺满”）；cups-web 会标记该布局，避免 CUPS 二次裁切；是否真正无边距取决于打印机驱动与纸张支持。
-- auto / none / 不传：交给 CUPS/驱动按默认策略处理（各驱动可能不同，不适合精确控制时改用 fit/fill/百分比）。
-- 百分比：可直接传 "80" 或 "80%"（范围 10–400，100 为原尺寸；数字可带或不带 %）。本机处理规则：
-  * 图片：把内容按百分比缩小并扩张画布留白居中（例如 "80" 表示图片内容缩到 80%，四周留白 10%），再以 fit 方式打印；不会放大到铺满（放大铺满请用 fill）。
-  * PDF/文档：用本机 PDF 框架把页面内容按百分比缩放并居中，页面尺寸不变，然后按实际页面打印。
-  * 不再需要 Ghostscript。
-
-5.4 常见图片打印需求 → 参数配方
-- 照片完整打印不裁切：print_scaling="fit"（可选 paper_size、orientation="auto"）。
-- 6 寸照片无边距铺满：paper_size="4x6", paper_type="photo", print_scaling="fill", color=true（orientation 可 auto 或显式指定；无边距取决于驱动/纸张）。
-- 照片方向横着出来了：传 rotation=90（或 -90 / 180）；若整页横竖不对，再调 orientation="landscape"/"portrait"。两者不要混淆。
-- 手机照片 EXIF 方向异常：不需要做任何本地处理，网关会自动按 EXIF 摆正；如需额外旋转再传 rotation（网关只会旋转一次）。
-- 要求缩小到 80%：print_scaling="80"（或 "80%"）。
-- 黑白/彩色：默认黑白；彩色照片传 color=true。
-- 负片效果：invert=true。
-- 超大照片打印慢/上传慢：compress_images=true（可配 max_side、quality 自定），由网关本机压缩。
-- 需要打印拍摄日期：photo_date_watermark=true（EXIF 有拍摄日期时生效）。
-- HEIC/WebP/TIFF 转 JPEG 打印：直接上传原图即可（可传 image_format="jpeg"、quality 指定）；网关本机转换。
-- 需要多图拼版每页 2/4/6/9 张：MCP print_file 不支持（每次一张），可使用 cups-web 网页端提交。
-
-5.5 图片处理限制
-- 动图（GIF 等）只取第一帧打印。
-- 日期水印依赖 EXIF 拍摄日期，无日期时跳过并在 localProcessing 中说明。
-- 若本机无法解码某张图片：未传任何显式图片处理参数时原样提交给 cups-web；传了处理参数时报错“本机无法解析图片…”。
-
-================================================================
-【六、print_text（纯文本）】
-- 必填：text（非空字符串，支持多行、UTF-8）。filename 可选（默认 print-text-<时间戳>.txt）。
-- 无需上传文件；网关生成 UTF-8 文本文件后提交打印。适合便签、小票、临时文字。
-- 支持通用打印参数（copies、color、duplex/sides、paper_size、orientation 等）。
-
-================================================================
-【七、print_url（网页与网络链接）】
-- 必填：url（http/https）。网关先请求判定类型：
-  * 网页（Content-Type 为 text/html 或 application/xhtml+xml，或扩展名 .html/.htm，或无法判定）→ 网关本机用无头 Microsoft Edge 直接渲染该 URL 为 PDF（超时 90 秒，输出 "<网页名>.pdf"），再执行本机 PDF 页码抽取 / 百分比缩放等处理。需要登录、验证码、强交互或依赖登录态的页面可能失败；失败时请改用 PDF 直链或 print_file。
-  * PDF / 图片 / 文档（HTML、SVG、MD、CSV、TXT、RTF、DOC、DOCX、ODT）/ 表格演示 / OFD 等文件直链 → 按类型自动走与 print_file 相同的本机处理管线（图片处理、页码抽取、缩放、本机转换等全部生效）。
-- 限制：单文件 ≤50MB，下载超时 90 秒；HTML 渲染 90 秒。print_url 支持全部通用参数（含 rotation 等图片参数）。
-- 提示：需要相对资源/样式/脚本正常加载的在线网页优先用 print_url；print_file 的 url 方案适合直达文件。
-
-================================================================
-【八、通用打印参数（print_text / print_file / print_url 均可用，未传用默认）】
-copies              整数 ≥1，默认 1（份数）
-color               true/false，默认 false（黑白）；彩色务必 true
-sides               one-sided / two-sided-long-edge / two-sided-short-edge（单面 / 双面长边翻页 / 双面短边翻页）
-duplex              true/false；与 sides 同时传时 sides 优先
-orientation         auto（默认）/ portrait（纵向）/ landscape（横向）
-paper_size          纸张尺寸，如 A4、Letter；依驱动支持，先 get_printer_options 查可用值
-paper_type          纸张类型，如 plain、photo（依驱动支持）
-media_source        进纸来源/纸盒（依驱动支持）
-print_scaling       fit / fill / auto / none 或 10–400 百分比（如 "80" / "80%"）；百分比由网关本机处理（详见 5.3）
-rotation            仅图片：顺时针旋转角度（任意数字，度；见 5.2），网关本机处理
-invert              仅图片：反色
-compress_images     仅图片：打印前压缩
-max_side            仅图片：最长边限制（像素），网关本机处理
-quality             仅图片：JPEG 质量 1–100，网关本机处理
-image_format        仅图片：输出格式 jpeg / png，网关本机处理
-photo_date_watermark 仅图片：EXIF 拍摄日期水印，网关本机处理
-page_range          页码范围，如 "1-3,5"；PDF 与已由网关转为 PDF 的文档在本机抽取后再打印（xls/xlsx/ppt/pptx/ofd 交后端处理）
-page_set            all（默认）/ even / odd / even-reverse（奇偶页；even-reverse=偶数页倒序，方便手动双面）；与 page_range 同时使用时基于 page_range 结果再筛选
-mirror              true/false（镜像），默认 false
-number_up           每张纸打印 N 页：1/2/4/6/9/16，默认 1
-page_border         N-up 页边框（仅 N-up 时生效）
-watermark_text      文字水印（由 cups-web 生成 PDF 后叠加）
-allow_font_fallback true/false，默认 false；cups-web 文档转换因缺字体失败时可改 true（排版可能变化）
-
-================================================================
-【九、reprint（重打历史记录）】
-- 必填：record_id（来自 list_print_history 返回的 records[].id）。
-- MCP 会先读取原记录快照，自动沿用原记录的全部参数（打印机、份数、单双面、彩色、方向、纸张/纸张类型/纸盒、缩放、页码范围、水印、N-up、图片排版等），再叠加本次显式传入的参数；只需传要修改的项。返回里的 appliedOptions 是最终生效参数。
-- printer 可选：不传沿用原记录的打印机；传了则改用指定打印机（换打印机时不会沿用原驱动的 driverOptions）。
-- 可覆盖：printer、copies、sides/duplex、color、orientation、paper_size、paper_type、media_source、print_scaling、page_range、page_set、mirror、watermark_text、number_up、page_border。
-- 图片记录额外可覆盖：compress_images、invert、per_page（每页 1/2/4/6/9 张）、photo_date_watermark；多图照片记录也可用 reprint 调整 per_page。图片的 rotation 旋转角度沿用原记录，不能通过 reprint 修改（要改旋转请重新用 print_file 上传原图）。
-- 无需重新上传文件；如果原文件已被清理，重打会失败，需重新上传打印。返回的 jobId 含义同普通打印。
-
-================================================================
-【十、任务查询与管理】
-- list_printers：返回可用打印机（名称、URI、状态等）。多台打印机时必须在打印调用中传 printer。
-- get_printer_status：不传 printer 返回全部；传 printer 返回该打印机实时状态/能力。
-- get_printer_options(printer)：返回驱动可选项（纸张尺寸/类型/纸盒等），用于确定 paper_size/paper_type/media_source 的合法取值。
-- list_jobs：当前未完成（排队/打印中/卡住）的任务。
-- cancel_job(job_id, printer 或 printer_uri)：取消未完成任务；参数来自 list_jobs。
-- list_print_history(limit=10, start="YYYY-MM-DD", end="YYYY-MM-DD")：历史记录（倒序，limit 1–100）。
-
-================================================================
-【十一、常见错误与排查】
-- “尚未认证”/“token 无效”：先 login 获取 token，并在请求头带 Authorization: Bearer <token>；token 无效则重新 login。
-- “存在多台打印机，请用 printer 参数指定”：错误信息里会列出可用名称与 URI，任选一个原样传给 printer。
-- “请提供 url、content_base64、file_path 三者之一（且只能一个）”：三种方案恰好传一个；content_base64 必须带 filename。
-- “使用 content_base64 时必须提供 filename 参数且带扩展名”：补 filename（如 photo.jpg / report.pdf）。
-- “文件不存在”：file_path 必须是网关所在机器上存在的路径；跨机器请改用 content_base64 或 url。
-- “文件过大”：单文件 50MB / 请求体 80MB 限制；可传 url/file_path 绕开 base64 膨胀，或请求网关用 compress_images/max_side 压缩（仍需先上传成功）。
-- 打印网页失败/排版异常：优先用 print_url（Edge 直接渲染 URL，可加载相对资源）；需要登录、验证码或强交互的页面可能失败，改用 PDF 或 print_file。
-- 图片方向不对：网关已自动按 EXIF 摆正；如需额外调整，用 rotation（任意角度，顺时针，如 90、-90、180）旋转图片内容，用 orientation 选页面横竖（两者独立）。
-- 图片打印成黑白：color 默认 false，传 color=true。
-- 缩放没生效/报错：百分比范围 10–400（如 "80" 或 "80%"）；fit/fill/auto/none 为小写英文。图片百分比是“缩小内容并留白居中”，放大铺满请用 fill。
-- 图片被裁切：fill 会铺满裁切，想要完整图用 fit。
-- “本机无法解析图片…”：图片损坏/格式本机无法解码；未传任何显式图片处理参数时会自动原样提交，传了处理参数则报此错，可改用其它图片格式或 PDF。
-- “本机无法转换 …（textutil/Edge）”或文档转 PDF 失败：检查文件是否损坏/加密；可传 PDF 重试；Word/RTF/ODT 依赖本机文本转换能力，xls/xlsx/ppt/pptx/ofd 由 cups-web 后端转换，仍失败请提供 PDF。
-- 日期水印没有出现：照片缺少 EXIF 拍摄日期（可查看 localProcessing 中是否提示“未找到 EXIF 拍摄日期”）。
-- 动图只打印了一帧：GIF 等只取首帧，属预期行为。
-- 返回 jobId 但没出纸：jobId 仅代表已入队；用 list_jobs 看是否卡住、缺纸/离线（get_printer_status），必要时 cancel_job。
-- reprint 找不到 record_id：先用 list_print_history 查询；注意记录分页/日期过滤。`;
+【注意】
+- 网页用 print_url（HTML 由服务端无头 Edge 渲染；需登录、验证码的页面可能失败）。
+- reprint 沿用原记录全部参数并叠加本次传入项；图片 rotation 不能通过 reprint 修改。
+- 多图拼版（每页 2/4/6/9 张）MCP 不支持，请在 cups-web 网页端提交，或用 reprint 覆盖历史多图记录的 per_page。
+- 常见报错：
+  “尚未认证/token 无效” → 先 login，并在请求头带 Authorization: Bearer <token>
+  “存在多台打印机” → 用 printer 指定名称或 URI
+  content_base64 缺 filename → 补上带扩展名的 filename
+  “文件过大” → 单文件 50MB、请求体 80MB 限制，可改用 url/file_path
+  打印成黑白 → 传 color=true`;
 
 
 
@@ -1777,7 +1644,7 @@ const TOOLS = [
   {
     name: 'print_guide',
     description:
-      '获取完整打印指南（首次使用或不确定时强烈建议先调用）：认证方式、推荐调用顺序、按内容类型选择工具、print_file 三种上传方案（url / content_base64 / file_path）与支持格式（图片 / PDF / HTML / SVG / MD / CSV / TXT / RTF / DOC / DOCX / ODT 等由网关本机转换处理，xls/xlsx/ppt/pptx/ofd 交 cups-web）、全部打印参数（copies、页码 page_range/page_set、rotation 任意角度、print_scaling 百分比、invert、compress_images、max_side、quality、image_format、photo_date_watermark、纸张/方向等）与常见需求配方、返回字段 convertedFrom/localProcessing、限制与常见错误排查。核心原则：远端只需提交原始文件和打印需求，不要在远端解析或编辑文档/图片。',
+      '获取本服务简明使用说明。首次使用或不确定工具、参数时先调用。核心原则：只提交原始文件和打印需求，文档转换/图片处理/PDF 抽页缩放均由服务端本机完成，不要在远端预处理。说明涵盖认证、调用顺序、print_file 上传三选一与支持格式、常用参数默认值（注意 color 默认 false 黑白）、返回字段与常见报错。',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -1827,7 +1694,7 @@ const TOOLS = [
   {
     name: 'print_file',
     description:
-      '打印单个文件：直接上传原始文件 + 打印需求即可，所有解析/转换/图片处理均由网关本机完成（不要在远端预处理）。支持：图片 png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff/psd/ico/jp2/avif；PDF；本机转 PDF 的 html/htm/xhtml、svg、md/markdown、csv、txt/text/log、rtf/rtfd、doc/docx/odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。上传方案三选一（必须且只能给一个）：① url=公网可访问直链，网关下载（≤50MB，超时90s）；② content_base64=文件字节 base64，必须同时给 filename（含扩展名，可带 data URL 前缀；解码后≤50MB，请求体≤80MB）；③ file_path=网关本机路径（支持 ~，仅同机/共享文件系统可用，≤50MB）。常用打印参数：copies（份数）、page_range="1-3,5"、page_set=all/even/odd/even-reverse（PDF 与转出文档由网关本机抽取，如转出文档第 2 页需传 page_range="2"）、rotation（图片顺时针任意角度，如 90、-15、37.5，自动先按 EXIF 摆正）、invert、compress_images、max_side、quality、image_format=jpeg/png、photo_date_watermark（EXIF 日期水印）、print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"，图片为缩小留白居中，PDF/文档为内容缩放居中，均由本机处理）、orientation/paper_size/paper_type/media_source、number_up、watermark_text、mirror、sides/duplex、color（默认 false 黑白，彩色务必 color=true）。多张图片请逐张调用。返回含 convertedFrom（原始文件名）与 localProcessing（本机处理步骤）。详见 print_guide。',
+      '打印单个文件：只需上传原始文件 + 打印需求，文档转换、图片处理、PDF 抽页缩放均由服务端本机完成，不要在远端预处理。支持：图片 png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff/psd/ico/jp2/avif；PDF；本机转 PDF 的 html/htm/xhtml、svg、md/markdown、csv、txt/text/log、rtf/rtfd、doc/docx/odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。上传三选一（必须且只能给一个）：url（公网直链，≤50MB，90s）、content_base64（必须同时给带扩展名的 filename；请求体≤80MB、解码后≤50MB）、file_path（服务端本机路径，支持 ~，≤50MB）。常用参数：copies、page_range="1-3,5"、page_set=all/even/odd/even-reverse、rotation（图片顺时针任意角度，先按 EXIF 摆正）、invert、compress_images、max_side、quality、image_format=jpeg/png、photo_date_watermark、print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"）、orientation/paper_size/paper_type/media_source、number_up、watermark_text、mirror、sides/duplex、color（默认 false 黑白，彩色务必 color=true）。多张图片逐张调用。返回含 convertedFrom 与 localProcessing。详见 print_guide。',
     inputSchema: {
       type: 'object',
       properties: {
