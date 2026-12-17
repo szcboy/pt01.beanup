@@ -1661,60 +1661,52 @@ const printOptionProps = {
 
 const UPLOAD_GUIDE = `打印 MCP 服务使用说明
 
-【唯一原则】
-你只需提交原始文件和打印需求（份数、页码、旋转、缩放、反色、水印、压缩、格式转换等）。
-所有文档解析/转换、图片处理、PDF 抽页与缩放都由服务端本机完成，不要在调用方预处理或转换文件。
+【如何提交文档打印（优先按此操作）】
+第 1 步：上传原始文件 → 推荐调用 POST /upload（地址与 MCP 同源，例如 https://pt01.beanup.com/upload；请求头 Authorization: Bearer <token>，未认证先见下文【认证】）
+  · 方式 A（推荐 multipart/form-data）：文件字段名 file，可额外传 filename 覆盖显示名
+    curl -H "Authorization: Bearer $TOKEN" -F "file=@report.pdf" https://pt01.beanup.com/upload
+  · 方式 B（原始字节）：POST /upload?filename=report.pdf，请求体直接放文件内容
+  · 返回 JSON：file_id（up_ 开头，有效期 ${UPLOAD_TTL_LABEL}）、filename、mime、size、created_at、expires_at
+第 2 步：提交打印 → 调用 MCP 工具 print_file，把 file_id 与打印参数一起传入：
+  print_file(file_id="up_...", copies=2, page_range="1-3", color=true)
+  printer 仅一台可省略；多台或不确定时先 list_printers 取名称/URI。
+第 3 步：查进度 → list_jobs / list_print_history；取消 cancel_job。
+
+其他提交方式：
+- 不用 file_id 时，print_file 还可四选一：url（公网直链，≤50MB，90s）/ content_base64（必须同时给带正确扩展名的 filename，请求体≤80MB）/ file_path（服务端本机路径，仅同机可用）；四者必须且只能给一个。
+- 纯文本 → print_text(text="...")：无需上传，服务端本机按 A4 纸张、宋体 5 号字（10.5pt）默认排版。
+- 网页/链接 → print_url(url="https://...")：HTML 由服务端无头 Edge 渲染为 PDF。
+- 重打历史 → reprint(record_id)。
+
+【可提交的文档（务必保留正确扩展名）】
+- 图片：png jpg jpeg gif webp bmp heic heif tif tiff psd ico jp2 avif（GIF 仅取首帧）
+- PDF：支持本机按 page_range/page_set 抽页与百分比缩放
+- 本机转 PDF：html htm xhtml、svg、md markdown、csv、txt text log（按 A4、宋体 5 号 / 10.5pt 默认排版）、rtf rtfd、doc docx odt（转出后同样支持页码与百分比缩放）
+- 交 cups-web 后端：xls xlsx ppt pptx ofd
+限制：单文件 ≤50MB（base64 解码后），/upload 或 MCP 请求体 ≤80MB；每次提交一个文件，多张图片逐张调用。损坏/加密文件会报错；图片无法解码且带处理参数会报错，可改用其他图片或 PDF。
+
+【提交打印需要的参数（全部有默认值，只传需要覆盖的，勿传空字符串或 null）】
+最常用：
+- copies=份数（默认 1）
+- color=true/false —— 默认 false 即黑白！彩色内容务必传 color=true
+- page_range="1-3,5"；page_set=all / even / odd / even-reverse
+- duplex=true/false；sides=one-sided / two-sided-long-edge / two-sided-short-edge
+- orientation=auto / portrait / landscape（页面横竖，不旋转图片）
+- paper_size=仅支持 A4（省略或传 "A4"，其他尺寸会报错）；paper_type=plain、photo 等；media_source=纸盒
+- print_scaling=fit / fill / auto / none 或百分比 "10"–"400"（"80" 或 "80%" 均可）
+  fit=完整显示可能留白；fill=铺满并裁切；百分比：图片为缩到 80% 留白居中，PDF/文档为内容缩放居中
+- number_up=1/2/4/6/9/16；page_border；mirror；watermark_text；allow_font_fallback
+图片专用（全部服务端本机执行）：
+- rotation=顺时针任意角度（如 90、-15、37.5，默认 0，先按 EXIF 自动摆正再旋转）
+- invert=true/false 反色
+- compress_images=true/false 压缩（默认最长边 ≤2400px、JPEG 质量 82）
+- max_side=200–12000 最长边上限；quality=1–100（默认 92，压缩时 82）
+- image_format=jpeg / png（默认 PNG 输入保持 PNG，其余 JPEG）
+- photo_date_watermark=true/false（叠加 EXIF 拍摄日期，无日期跳过）
+rotation 转图片内容，orientation 选纸张横竖，两者独立。
 
 【认证】
 首次调用 login(username="打印系统账号（默认 admin）", password="打印系统密码")，返回 mcp_ 开头的长期 token（只显示一次）；之后请求头带 Authorization: Bearer <token> 即可永久免密，当前会话也自动免密。已认证不要重复 login。
-
-【使用顺序】
-1. 未认证先 login。
-2. 只有一台打印机时 printer 可省略；多台或不确定时先 list_printers，把名称或 URI 传给 printer。
-3. 需要非默认纸张/纸型/纸盒时先 get_printer_options(printer) 查合法取值。
-4. 提交打印：
-   - 纯文本 → print_text(text)
-   - 文件（PDF/图片/文档等）→ print_file
-   - 网页或链接 → print_url(url)
-   - 重打历史 → reprint(record_id)
-5. 查进度 list_jobs / list_print_history，取消 cancel_job。
-
-【纯文本默认排版】
-print_text 与纯文本文件（.txt .text .log）由服务端本机排版，默认 A4 纸张、宋体 5 号字（10.5pt）、标准页边距；无需在远端设置字体或排版。
-
-【print_file 上传四选一（必须且只能一个）】
-- file_id（推荐）：先 POST /upload 上传文件（地址与 MCP 同源，如 https://<域名>/upload；请求头 Authorization: Bearer <token>；multipart/form-data，文件字段名 file），返回 file_id 后调用 print_file(file_id=...)。适合大文件、避免在 MCP JSON 里传大段 base64。文件有效期 ${UPLOAD_TTL_LABEL}。上传响应也返回 filename/size/expires_at。
-  示例：curl -H "Authorization: Bearer $TOKEN" -F "file=@report.pdf" https://<域名>/upload
-- url：公网可访问的文件直链，服务端下载（≤50MB，90 秒超时）。
-- content_base64：文件 base64，必须同时提供带正确扩展名的 filename（如 report.pdf、photo.jpg）；解码后 ≤50MB，请求体 ≤80MB。
-- file_path：服务端本机路径（支持 ~，仅同机/共享文件系统可用，≤50MB）。
-单文件 ≤50MB；每次一个文件；多张图片逐张调用。
-
-【支持格式（务必保留正确扩展名）】
-- 图片：png jpg jpeg gif webp bmp heic heif tif tiff psd ico jp2 avif（GIF 仅取首帧）
-- PDF：支持本机按 page_range/page_set 抽页与百分比缩放
-- 本机转 PDF：html htm xhtml、svg、md markdown、csv、txt text log、rtf rtfd、doc docx odt（转出后同样支持页码与百分比缩放；其中 txt/text/log 纯文本按 A4、宋体 5 号 / 10.5pt 默认排版）
-- 交 cups-web 后端：xls xlsx ppt pptx ofd
-损坏/加密文件会报错；图片无法解码且带处理参数会报错，可改用其他图片或 PDF。
-
-【打印参数（均有默认值，只传需要覆盖的，勿传空字符串或 null）】
-copies=份数（默认 1）
-color=true/false —— 默认 false 即黑白！彩色内容务必传 color=true
-duplex=true/false；sides=one-sided / two-sided-long-edge / two-sided-short-edge
-orientation=auto / portrait / landscape（页面横竖，不旋转图片）
-paper_size=仅支持 A4（建议省略或传 "A4"，其他尺寸会报错）；paper_type=plain、photo 等；media_source=纸盒
-print_scaling=fit / fill / auto / none，或百分比 "10"–"400"（"80" 或 "80%" 均可）
-  fit=完整显示可能留白；fill=铺满并裁切；百分比：图片为缩到 80% 留白居中，PDF/文档为内容缩放居中；放大铺满用 fill
-page_range="1-3,5"；page_set=all / even / odd / even-reverse
-number_up=1/2/4/6/9/16；page_border；mirror；watermark_text；allow_font_fallback
-图片专用（全部服务端本机执行）：
-  rotation=顺时针任意角度（如 90、-15、37.5，默认 0，会先按 EXIF 自动摆正再旋转）
-  invert=true/false 反色
-  compress_images=true/false 压缩（默认最长边 ≤2400px、JPEG 质量 82）
-  max_side=200–12000 最长边上限；quality=1–100（默认 92，压缩时 82）
-  image_format=jpeg / png（默认 PNG 输入保持 PNG，其余 JPEG）
-  photo_date_watermark=true/false（叠加 EXIF 拍摄日期，无日期跳过）
-rotation 转图片内容，orientation 选纸张横竖，两者独立。
 
 【返回】
 ok、printer、filename、jobId、pages、sides、isColor、copies；
@@ -1722,7 +1714,8 @@ ok、printer、filename、jobId、pages、sides、isColor、copies；
 jobId 仅代表已入队，不代表已出纸。
 
 【注意】
-- 网页用 print_url（HTML 由服务端无头 Edge 渲染；需登录、验证码的页面可能失败）。
+- 唯一原则：你只需提交原始文件 + 打印需求；所有文档解析/转换、图片处理、PDF 抽页与缩放都由服务端本机完成，不要在调用方预处理或转换文件。
+- 需要指定打印机/纸型/纸盒时：多台或不确定先 list_printers；非默认纸型/纸盒先 get_printer_options(printer) 查合法取值。
 - reprint 沿用原记录全部参数并叠加本次传入项；图片 rotation 不能通过 reprint 修改。
 - 多图拼版（每页 2/4/6/9 张）MCP 不支持，请在 cups-web 网页端提交，或用 reprint 覆盖历史多图记录的 per_page。
 - 常见报错：
@@ -1758,7 +1751,7 @@ const TOOLS = [
   {
     name: 'print_guide',
     description:
-      '获取本服务简明使用说明。首次使用或不确定工具、参数时先调用。核心原则：只提交原始文件和打印需求，文档转换/图片处理/PDF 抽页缩放均由服务端本机完成，不要在远端预处理。说明涵盖认证、调用顺序、print_file 上传四选一（含 POST /upload + file_id）与支持格式、常用参数默认值（注意 color 默认 false 黑白）、返回字段与常见报错。',
+      '获取本服务简明使用说明。首次使用或不确定工具、参数时先调用。优先说明如何提交文档打印（POST /upload 上传文件拿 file_id → print_file 提交打印，含 API 请求格式与 curl 示例）、可提交的文档类型与限制、提交打印需要的参数及默认值（注意 color 默认 false 黑白）。核心原则：只提交原始文件和打印需求，文档转换/图片处理/PDF 抽页缩放均由服务端本机完成，不要在远端预处理。说明还涵盖其他提交方式、认证、返回字段与常见报错。',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -2333,14 +2326,14 @@ async function processJsonRpc(req, msg, sessionIdRef) {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions:
-            '这是私人打印机 MCP 服务（Streamable HTTP，入口 POST /mcp）。首次使用或不确定流程时，先调用 print_guide 获取完整中文指南（上传方案、支持格式、全部参数与常见错误排查）。\n' +
-            '【核心原则】调用方只需提交原始文件和打印需求（份数、页码、旋转、缩放、反色、日期水印、压缩、格式转换等）；所有文档解析、格式转换、图片处理、PDF 页码抽取与缩放均由网关本机完成，不要在远端预处理或转换文件。\n' +
+            '这是私人打印机 MCP 服务（Streamable HTTP，入口 POST /mcp）。首次使用或不确定流程时，先调用 print_guide 获取完整中文指南。\n' +
+            '【如何提交文档打印（优先按此操作）】① 上传原始文件：POST /upload（与 MCP 同源，如 https://pt01.beanup.com/upload），请求头 Authorization: Bearer <token>；multipart/form-data 字段名 file（可加 filename），或原始字节 + ?filename=xxx；返回 file_id（up_ 开头，有效期 ' + UPLOAD_TTL_LABEL + '）。② 提交打印：print_file(file_id="up_...", copies=2, page_range="1-3", color=true)；printer 仅一台可省略，多台先 list_printers。③ 查询/取消：list_jobs / list_print_history / cancel_job。\n' +
+            '【其他提交方式】不用 file_id 时 print_file 可四选一（必须且只能一个）：url（公网直链 ≤50MB，90s）/ content_base64（必须带正确扩展名的 filename）/ file_path（服务端本机路径）；纯文字直接 print_text(text="...")（本机按 A4、宋体 5 号 / 10.5pt 默认排版，无需上传）；网页用 print_url；重打历史用 reprint(record_id)。\n' +
+            '【可提交的文档（务必保留正确扩展名）】图片 .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif（GIF 仅首帧）；.pdf（本机抽页与百分比缩放）；本机转 PDF：.html .htm .xhtml、.svg、.md/.markdown、.csv、.txt/.text/.log（纯文本按 A4、宋体 5 号 / 10.5pt 默认排版）、.rtf/.rtfd、.doc/.docx/.odt；交 cups-web 后端：.xls .xlsx .ppt .pptx .ofd。限制：单文件 ≤50MB，请求体 ≤80MB，每次一个文件，多张图片逐张调用。\n' +
+            '【提交打印需要的参数（全部有默认值，只传需要覆盖的，勿传空字符串或 null）】最常用：copies（份数，默认 1）；color（默认 false 黑白！彩色务必 color=true）；page_range="1-3,5"；page_set=all/even/odd/even-reverse；duplex/sides；orientation=auto/portrait/landscape（纸张方向，不旋转图片）；paper_size（仅支持 A4，省略或传 "A4"）；paper_type；media_source；print_scaling=fit/fill/auto/none 或百分比 "10"–"400"；number_up；page_border；mirror；watermark_text；allow_font_fallback。图片专用（本机执行）：rotation（顺时针任意角度，先按 EXIF 摆正）、invert、compress_images、max_side、quality(1–100)、image_format=jpeg/png、photo_date_watermark。\n' +
             '【认证】首次调用 login(username, password) 提交 cups-web 账号和密码（username 默认 admin），返回长期 token（仅显示一次）；后续请求头带 Authorization: Bearer <token> 永久免密，当前会话也免密。已认证时不要重复 login。\n' +
-            '【推荐顺序】login（未认证时）→ 多台或不确定时 list_printers 取打印机名称/URI → 需要非默认纸张/纸张类型/纸盒时 get_printer_options → print_text / print_file / print_url → list_jobs 或 list_print_history 查进度，cancel_job 取消。所有参数都有默认值，只传需要的，不要传空字符串或 null。\n' +
-            '【按内容选工具】纯文字用 print_text（文字放 text，无需上传；服务端本机按 A4、宋体 5 号 / 10.5pt 默认排版）；文件/图片用 print_file（file_id / url / content_base64 / file_path 四选一，必须且只能一个，每次一个文件，多张图片逐张调用）；网页用 print_url（HTML 用本机无头 Edge 渲染为 PDF；文件直链走同一本机处理管线）；重打历史用 reprint(record_id)。\n' +
-            `【上传方案】file_id=先 POST /upload（与 MCP 同源，请求头 Authorization: Bearer <token>，multipart 字段 file）换取，再用 print_file(file_id=...)，推荐大文件、有效期 ${UPLOAD_TTL_LABEL}；url=公网可访问直链（网关下载，≤50MB，90s 超时）；content_base64=文件字节 base64（必须同时给带正确扩展名的 filename，可带 data URL 前缀，解码后≤50MB，请求体≤80MB）；file_path=网关所在机器本机路径（支持 ~，仅同机/共享文件系统时可用）。\n` +
-            '【支持格式】图片 .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .psd .ico .jp2 .avif；.pdf；本机转 PDF 的 .html .htm .xhtml、.svg、.md/.markdown、.csv、.txt/.text/.log（纯文本按 A4、宋体 5 号 / 10.5pt 默认排版）、.rtf/.rtfd、.doc/.docx/.odt；xls/xlsx/ppt/pptx/ofd 交 cups-web 后端。转换后支持 page_range/page_set 与百分比缩放。\n' +
-            '【打印参数】copies（份数）；page_range="1-3,5"；page_set=all/even/odd/even-reverse；rotation（仅图片，顺时针任意角度，如 90、-15、37.5，自动先按 EXIF 摆正）；invert；compress_images；max_side；quality(1–100)；image_format=jpeg/png；photo_date_watermark（EXIF 日期水印）；print_scaling=fit/fill/auto/none 或百分比 "10"–"400"（如 "80"，图片缩小留白居中，PDF/文档内容缩放居中）；orientation=auto/portrait/landscape（页面/纸张方向，非旋转图片）；paper_size（本机打印机仅支持 A4，省略或传 "A4"）；paper_type（plain/photo 等）；media_source；number_up；watermark_text；mirror；sides/duplex；color（默认 false 黑白！彩色务必 color=true）。\n' +
+            '【核心原则】调用方只需提交原始文件和打印需求（份数、页码、旋转、缩放、反色、日期水印、压缩、格式转换等）；所有文档解析、格式转换、图片处理、PDF 页码抽取与缩放均由网关本机完成，不要在远端预处理或转换文件。\n' +
+            '【推荐顺序】login（未认证时）→ 多台或不确定时 list_printers 取打印机名称/URI → 需要非默认纸张/纸张类型/纸盒时 get_printer_options → print_file / print_text / print_url → list_jobs 或 list_print_history 查进度，cancel_job 取消。\n' +
             '【返回含义】打印返回含 ok、jobId、pages、sides、isColor、copies，以及 convertedFrom（原始文件名）和 localProcessing（本机处理步骤）；jobId 仅代表已入队（IPP 已接受），不代表已物理打印完成；用 list_jobs / get_printer_status 查看是否卡住或缺纸。\n' +
             '【重打】reprint(record_id) 自动沿用原记录全部参数（含原打印机）并叠加本次传入的覆盖项；图片旋转已在本机处理进文件，不能通过 reprint 修改，需用 print_file 重新上传原图。\n' +
             '【限制】GIF 等动图只取首帧；加密/损坏文件会报错；xls/xlsx/ppt/pptx/ofd 转换失败时请改用 PDF；MCP 每次一张图片，多图每页排版需网页端提交。更多细节与错误处理见 print_guide。',
