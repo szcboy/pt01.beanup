@@ -1,0 +1,1063 @@
+#!/usr/bin/env node
+// cups-web MCP 网关：对外暴露 MCP (Streamable HTTP) 打印服务，其余请求透明反代到 cups-web。
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const PORT = Number(process.env.PORT || 1180);
+const CUPSWEB_URL = (process.env.CUPSWEB_URL || 'http://127.0.0.1:1181').replace(/\/+$/, '');
+const CUPSWEB = new URL(CUPSWEB_URL);
+const STATE_FILE = process.env.STATE_FILE || path.join(path.dirname(fileURLToPath(import.meta.url)), 'state.json');
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
+const MAX_FETCH_BYTES = 50 * 1024 * 1024;
+const MAX_REQUEST_BYTES = 80 * 1024 * 1024;
+const EDGE_BIN = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
+const SERVER_NAME = 'cups-print-mcp';
+const SERVER_VERSION = '1.0.0';
+
+function log(...a) {
+  console.log(new Date().toISOString(), '[cups-mcp]', ...a);
+}
+
+// ---------------- state ----------------
+
+function normalizeState(s) {
+  return {
+    cupsWebApiKey: typeof s.cupsWebApiKey === 'string' ? s.cupsWebApiKey : '',
+    tokens: Array.isArray(s.tokens) ? s.tokens : [],
+    sessions: s.sessions && typeof s.sessions === 'object' ? s.sessions : {},
+  };
+}
+
+function loadState() {
+  try {
+    return normalizeState(JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')));
+  } catch {
+    return normalizeState({});
+  }
+}
+
+let state = loadState();
+
+function saveState() {
+  try {
+    const tmp = STATE_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, STATE_FILE);
+    fs.chmodSync(STATE_FILE, 0o600);
+  } catch (e) {
+    log('saveState failed:', e.message);
+  }
+}
+
+const sha256hex = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const randomMcpToken = () => 'mcp_' + crypto.randomBytes(32).toString('base64url');
+
+// ---------------- auth ----------------
+
+function extractBearer(req) {
+  const v = String(req.headers['authorization'] || '').trim();
+  const m = /^Bearer\s+(.+)$/i.exec(v);
+  if (m) return m[1].trim();
+  return String(req.headers['x-mcp-token'] || '').trim();
+}
+
+function getSessionId(req) {
+  return String(req.headers['mcp-session-id'] || '').trim();
+}
+
+function checkAuth(req) {
+  const token = extractBearer(req);
+  if (token) {
+    const hash = sha256hex(token);
+    const entry = state.tokens.find((t) => t.hash === hash);
+    if (entry) {
+      entry.lastUsedAt = new Date().toISOString();
+      saveState();
+      return { ok: true, via: 'token' };
+    }
+    return { ok: false, invalidToken: true };
+  }
+  const sid = getSessionId(req);
+  if (sid && state.sessions[sid]?.authenticated) {
+    return { ok: true, via: 'session', sid };
+  }
+  return { ok: false };
+}
+
+function getSetCookies(res) {
+  if (typeof res.headers.getSetCookie === 'function') return res.headers.getSetCookie();
+  const v = res.headers.get('set-cookie');
+  return v ? [v] : [];
+}
+
+async function isBackendKeyValid(key) {
+  if (!key) return false;
+  try {
+    const res = await fetch(CUPSWEB_URL + '/api/printers', {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function createBackendApiKey(cookieHeader, csrfToken) {
+  const res = await fetch(CUPSWEB_URL + '/api/api-keys', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: cookieHeader,
+      'X-CSRF-Token': csrfToken,
+    },
+    body: JSON.stringify({ name: 'mcp-gateway', expiresInDays: 0 }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => '');
+    throw new Error(`创建后端凭据失败 (${res.status}) ${t.slice(0, 200)}`);
+  }
+  const data = await res.json();
+  if (!data?.key) throw new Error('创建后端凭据失败：响应中没有 key');
+  return data.key;
+}
+
+async function loginAndIssueToken(password, sessionId, label) {
+  if (typeof password !== 'string' || password.length === 0) {
+    throw new Error('缺少 password 参数');
+  }
+  const res = await fetch(CUPSWEB_URL + '/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: ADMIN_USERNAME, password }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (res.status === 401) throw new Error('密码错误');
+  if (res.status === 429) throw new Error('密码错误次数过多，请 15 分钟后再试');
+  if (!res.ok) {
+    const t = await res.text().catch(() => '');
+    throw new Error(`登录验证失败 (${res.status}) ${t.slice(0, 200)}`);
+  }
+
+  const setCookies = getSetCookies(res);
+  const pairs = [];
+  let csrf = '';
+  for (const sc of setCookies) {
+    const pair = sc.split(';')[0].trim();
+    if (!pair) continue;
+    pairs.push(pair);
+    const idx = pair.indexOf('=');
+    if (idx > 0) {
+      const k = pair.slice(0, idx).trim();
+      const v = pair.slice(idx + 1).trim();
+      if (k === 'csrf_token') csrf = decodeURIComponent(v);
+    }
+  }
+
+  if (!(await isBackendKeyValid(state.cupsWebApiKey))) {
+    state.cupsWebApiKey = await createBackendApiKey(pairs.join('; '), csrf);
+    log('created cups-web api key for gateway');
+  }
+
+  const plain = randomMcpToken();
+  state.tokens.push({
+    hash: sha256hex(plain),
+    label: typeof label === 'string' && label.trim() ? label.trim().slice(0, 64) : 'default',
+    createdAt: new Date().toISOString(),
+    lastUsedAt: '',
+  });
+  if (state.tokens.length > 50) state.tokens.splice(0, state.tokens.length - 50);
+
+  if (sessionId) {
+    state.sessions[sessionId] = {
+      ...(state.sessions[sessionId] || {}),
+      authenticated: true,
+      authedAt: new Date().toISOString(),
+    };
+  }
+  pruneSessions();
+  saveState();
+  return plain;
+}
+
+function pruneSessions() {
+  const ids = Object.keys(state.sessions);
+  if (ids.length <= 100) return;
+  ids.sort((a, b) => String(state.sessions[a]?.createdAt || '').localeCompare(String(state.sessions[b]?.createdAt || '')));
+  for (const id of ids.slice(0, ids.length - 100)) delete state.sessions[id];
+}
+
+// ---------------- cups-web API ----------------
+
+async function cupsFetch(apiPath, opts = {}) {
+  if (!state.cupsWebApiKey) {
+    throw new Error('MCP 尚未初始化：请先调用 login 工具验证密码');
+  }
+  const headers = new Headers(opts.headers || {});
+  headers.set('Authorization', `Bearer ${state.cupsWebApiKey}`);
+  const res = await fetch(CUPSWEB_URL + apiPath, {
+    method: opts.method || 'GET',
+    headers,
+    body: opts.body,
+    signal: AbortSignal.timeout(opts.timeoutMs || 180000),
+  });
+  const ct = String(res.headers.get('content-type') || '');
+  let data;
+  if (ct.includes('application/json')) {
+    const txt = await res.text();
+    try {
+      data = JSON.parse(txt);
+    } catch {
+      data = txt;
+    }
+  } else {
+    data = await res.text();
+  }
+  if (!res.ok) {
+    const msg = typeof data === 'string' ? data : data?.message || data?.error || JSON.stringify(data);
+    const err = new Error(`cups-web 返回 ${res.status}: ${String(msg).slice(0, 400)}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+function pickPrinterUri(p) {
+  return p?.uri || p?.printerUri || p?.printer_uri || p?.deviceUri || '';
+}
+function pickPrinterName(p) {
+  return p?.name || p?.printerName || p?.queue || '';
+}
+
+async function listPrintersRaw() {
+  const data = await cupsFetch('/api/printers');
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.printers)) return data.printers;
+  if (Array.isArray(data?.items)) return data.items;
+  return [];
+}
+
+async function resolvePrinter(input) {
+  const printers = await listPrintersRaw();
+  if (printers.length === 0) throw new Error('未发现任何打印机');
+  const norm = (s) => String(s || '').trim().toLowerCase();
+  if (input !== undefined && input !== null && String(input).trim() !== '') {
+    const q = norm(input);
+    const exact = printers.find((p) => norm(pickPrinterUri(p)) === q || norm(pickPrinterName(p)) === q);
+    const fuzzy =
+      exact ||
+      printers.find(
+        (p) =>
+          norm(pickPrinterUri(p)).endsWith('/' + q) ||
+          norm(pickPrinterName(p)).includes(q) ||
+          norm(pickPrinterUri(p)).includes(q)
+      );
+    if (!fuzzy) {
+      throw new Error(
+        `未找到打印机 "${input}"，可用打印机：${printers
+          .map((p) => `${pickPrinterName(p)} (${pickPrinterUri(p)})`)
+          .join('；')}`
+      );
+    }
+    return { uri: pickPrinterUri(fuzzy), name: pickPrinterName(fuzzy), raw: fuzzy };
+  }
+  if (printers.length === 1) {
+    return { uri: pickPrinterUri(printers[0]), name: pickPrinterName(printers[0]), raw: printers[0] };
+  }
+  throw new Error(
+    `存在多台打印机，请用 printer 参数指定：${printers
+      .map((p) => `${pickPrinterName(p)} (${pickPrinterUri(p)})`)
+      .join('；')}`
+  );
+}
+
+// ---------------- printing helpers ----------------
+
+function appendPrintOptions(form, args) {
+  const direct = [
+    'copies',
+    'sides',
+    'orientation',
+    'paper_size',
+    'paper_type',
+    'media_source',
+    'print_scaling',
+    'page_range',
+    'page_set',
+    'watermark_text',
+    'number_up',
+    'number_up_layout',
+    'page_border',
+    'name',
+  ];
+  for (const key of direct) {
+    if (args[key] !== undefined && args[key] !== null && args[key] !== '') {
+      form.append(key, String(args[key]));
+    }
+  }
+  if (args.driver_options !== undefined && args.driver_options !== null) {
+    const v = typeof args.driver_options === 'string' ? args.driver_options : JSON.stringify(args.driver_options);
+    if (v) form.append('driver_options', v);
+  }
+  for (const boolKey of ['duplex', 'color', 'mirror', 'allow_font_fallback']) {
+    if (args[boolKey] !== undefined && args[boolKey] !== null) {
+      form.append(boolKey, args[boolKey] ? 'true' : 'false');
+    }
+  }
+}
+
+async function submitPrint(printer, blob, filename, args) {
+  const resolved = await resolvePrinter(printer);
+  const form = new FormData();
+  form.append('printer', resolved.uri);
+  form.append('file', blob, filename);
+  appendPrintOptions(form, args);
+  const data = await cupsFetch('/api/print', { method: 'POST', body: form, timeoutMs: 300000 });
+  return {
+    ok: data?.ok ?? true,
+    printer: resolved.name,
+    printerUri: resolved.uri,
+    filename,
+    jobId: data?.jobId ?? null,
+    pages: data?.pages ?? null,
+    sides: data?.sides ?? null,
+    isDuplex: data?.isDuplex ?? null,
+    isColor: data?.isColor ?? null,
+    copies: data?.copies ?? null,
+    note: '任务已提交到打印队列（IPP 已接受，不代表已物理打印完成）。可用 list_jobs 查看进行中任务，用 list_print_history 查看历史记录。',
+  };
+}
+
+const MIME_BY_EXT = {
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/plain',
+  '.csv': 'text/csv',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.ofd': 'application/ofd',
+};
+
+function mimeFromFilename(name, fallback = 'application/octet-stream') {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  return MIME_BY_EXT[ext] || fallback;
+}
+
+function filenameFromUrl(u) {
+  try {
+    const p = new URL(u).pathname;
+    const base = decodeURIComponent(path.basename(p));
+    return base && base !== '/' ? base : '';
+  } catch {
+    return '';
+  }
+}
+
+async function fetchUrlBuffer(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error(`无效的 URL: ${url}`);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('仅支持 http/https URL');
+  }
+  const res = await fetch(u, {
+    redirect: 'follow',
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+      Accept: '*/*',
+    },
+    signal: AbortSignal.timeout(90000),
+  });
+  if (!res.ok) throw new Error(`下载失败 (${res.status})`);
+  const len = Number(res.headers.get('content-length') || 0);
+  if (len > MAX_FETCH_BYTES) throw new Error(`文件过大（${len} 字节），上限 ${MAX_FETCH_BYTES} 字节`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > MAX_FETCH_BYTES) throw new Error(`文件过大（${buf.length} 字节），上限 ${MAX_FETCH_BYTES} 字节`);
+  return {
+    buf,
+    contentType: String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(),
+    filename: filenameFromUrl(res.url || url),
+  };
+}
+
+function htmlToPdfBuffer(url) {
+  if (!fs.existsSync(EDGE_BIN)) {
+    throw new Error('未找到 Microsoft Edge，无法将网页转为 PDF；请改用 print_file 提供 PDF 文件或链接');
+  }
+  return new Promise((resolve, reject) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cups-mcp-'));
+    const out = path.join(dir, 'page.pdf');
+    const profile = path.join(dir, 'profile');
+    const args = [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--no-pdf-header-footer',
+      `--user-data-dir=${profile}`,
+      `--print-to-pdf=${out}`,
+      '--virtual-time-budget=15000',
+      url,
+    ];
+    execFile(EDGE_BIN, args, { timeout: 90000, maxBuffer: 1024 * 1024 }, (err) => {
+      try {
+        if (err) return reject(new Error('网页转 PDF 失败: ' + err.message));
+        if (!fs.existsSync(out) || fs.statSync(out).size < 100) return reject(new Error('网页转 PDF 失败: 未生成文件'));
+        resolve(fs.readFileSync(out));
+      } catch (e) {
+        reject(e);
+      } finally {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {}
+      }
+    });
+  });
+}
+
+function expandHome(p) {
+  if (!p) return p;
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+// ---------------- MCP tools ----------------
+
+const printOptionProps = {
+  copies: { type: 'integer', minimum: 1, description: '份数，默认 1' },
+  duplex: { type: 'boolean', description: '是否双面打印；与 sides 二选一' },
+  sides: {
+    type: 'string',
+    enum: ['one-sided', 'two-sided-long-edge', 'two-sided-short-edge'],
+    description: '单双面及翻页方向，优先级高于 duplex',
+  },
+  color: { type: 'boolean', description: '是否彩色打印（默认 false，黑白）' },
+  orientation: { type: 'string', enum: ['auto', 'portrait', 'landscape'], description: '纸张方向，默认 auto' },
+  paper_size: { type: 'string', description: '纸张尺寸，如 A4、Letter；不传使用打印机默认' },
+  paper_type: { type: 'string', description: '纸张类型，如 plain、photo' },
+  media_source: { type: 'string', description: '进纸来源/纸盒' },
+  print_scaling: { type: 'string', description: '缩放方式：fit/fill/auto/none 或百分比数字' },
+  page_range: { type: 'string', description: '页码范围，如 "1-3,5"' },
+  page_set: { type: 'string', enum: ['all', 'even', 'odd', 'even-reverse'], description: '奇偶页打印' },
+  mirror: { type: 'boolean', description: '是否镜像打印' },
+  number_up: { type: 'integer', enum: [1, 2, 4, 6, 9, 16], description: '每张纸打印 N 页' },
+  page_border: { type: 'string', description: 'N-up 页边框' },
+  watermark_text: { type: 'string', description: '文字水印' },
+  allow_font_fallback: {
+    type: 'boolean',
+    description: '允许缺失字体回退。默认 false；若因缺少字体报错，可按需改为 true（排版可能变化）',
+  },
+};
+
+const TOOLS = [
+  {
+    name: 'login',
+    description:
+      '首次对接时验证打印系统密码。验证成功后返回一个长期有效的 token（只显示一次），并让当前 MCP 会话免密；后续请求在 HTTP 头带 Authorization: Bearer <token> 即可永久免密。已认证时无需重复调用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        password: { type: 'string', description: '打印系统（cups-web 管理员账号）的密码' },
+        label: { type: 'string', description: '可选，给该 token 的备注名' },
+      },
+      required: ['password'],
+    },
+  },
+  {
+    name: 'auth_status',
+    description: '查看当前 MCP 连接是否已经通过认证，以及认证方式和可用打印机数量。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'list_printers',
+    description: '列出本机可用的打印机（名称、URI、状态等）。打印前可先调用它确认目标打印机。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_printer_status',
+    description: '查询打印机实时状态与能力（在线/离线、排队任务数、纸张等）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        printer: { type: 'string', description: '打印机名称或 URI；不传则返回所有打印机的状态' },
+      },
+    },
+  },
+  {
+    name: 'get_printer_options',
+    description: '查询某台打印机的驱动可选项（纸张尺寸、纸张类型、纸盒等）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        printer: { type: 'string', description: '打印机名称或 URI' },
+      },
+      required: ['printer'],
+    },
+  },
+  {
+    name: 'print_text',
+    description: '把一段纯文本直接打印出来（适合打印便签、订单小票、临时内容）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '要打印的文本内容' },
+        printer: { type: 'string', description: '打印机名称或 URI；不传且只有一台打印机时自动使用该打印机' },
+        filename: { type: 'string', description: '可选，显示在打印历史中的文件名' },
+        ...printOptionProps,
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'print_file',
+    description:
+      '打印一个文件。支持三种来源（任选一种）：url（网络文件链接）、content_base64（文件内容的 base64，可带 data URL 前缀）、file_path（本机文件路径）。支持 PDF、Office(docx/xlsx/pptx)、图片、纯文本、OFD 等。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: '要打印的文件 URL（http/https）' },
+        content_base64: { type: 'string', description: '文件内容的 base64 编码' },
+        file_path: { type: 'string', description: '本机文件绝对路径（支持 ~）' },
+        filename: { type: 'string', description: '文件名（用于判断类型和显示在历史中；base64 来源建议必填）' },
+        printer: { type: 'string', description: '打印机名称或 URI；不传且只有一台打印机时自动使用该打印机' },
+        ...printOptionProps,
+      },
+    },
+  },
+  {
+    name: 'print_url',
+    description:
+      '打印一个网页或网络文件链接。网页会自动用无头浏览器转成 PDF 后打印；PDF/图片等文件直接打印；Office 文件走转换后打印。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: '网页或文件的 URL（http/https）' },
+        printer: { type: 'string', description: '打印机名称或 URI；不传且只有一台打印机时自动使用该打印机' },
+        ...printOptionProps,
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'list_jobs',
+    description: '查看 CUPS 中当前未完成（排队/打印中/卡住）的打印任务。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'cancel_job',
+    description: '取消一个未完成的打印任务。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'integer', description: '任务 ID（来自 list_jobs 的 id / jobId）' },
+        printer: { type: 'string', description: '打印机名称或 URI（可与 printer_uri 二选一）' },
+        printer_uri: { type: 'string', description: '打印机 URI（来自 list_jobs 的 printerUri）' },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
+    name: 'list_print_history',
+    description: '查看打印历史记录（按时间倒序）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: '返回条数，默认 10' },
+        start: { type: 'string', description: '起始日期 YYYY-MM-DD（可选）' },
+        end: { type: 'string', description: '结束日期 YYYY-MM-DD（可选）' },
+      },
+    },
+  },
+  {
+    name: 'reprint',
+    description: '按历史记录重新打印某次打印的文件，可覆盖部分打印参数。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        record_id: { type: 'integer', description: '历史记录 ID（来自 list_print_history 的 id）' },
+        printer: { type: 'string', description: '打印机名称或 URI；不传沿用原记录' },
+        copies: { type: 'integer', minimum: 1, description: '份数' },
+        duplex: { type: 'boolean', description: '是否双面' },
+        sides: { type: 'string', enum: ['one-sided', 'two-sided-long-edge', 'two-sided-short-edge'] },
+        color: { type: 'boolean', description: '是否彩色' },
+        orientation: { type: 'string', enum: ['auto', 'portrait', 'landscape'] },
+        paper_size: { type: 'string', description: '纸张尺寸' },
+        paper_type: { type: 'string', description: '纸张类型' },
+        media_source: { type: 'string', description: '进纸来源' },
+        print_scaling: { type: 'string', description: '缩放方式' },
+        page_range: { type: 'string', description: '页码范围' },
+        page_set: { type: 'string', enum: ['all', 'even', 'odd', 'even-reverse'] },
+        mirror: { type: 'boolean' },
+        watermark_text: { type: 'string' },
+        number_up: { type: 'integer', enum: [1, 2, 4, 6, 9, 16] },
+        page_border: { type: 'string' },
+      },
+      required: ['record_id'],
+    },
+  },
+];
+
+function toolText(data, isError = false) {
+  const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+  return isError ? { content: [{ type: 'text', text }], isError: true } : { content: [{ type: 'text', text }] };
+}
+
+const REPRINT_FIELD_MAP = {
+  printer: 'printer',
+  copies: 'copies',
+  sides: 'sides',
+  duplex: 'duplex',
+  color: 'color',
+  orientation: 'orientation',
+  paper_size: 'paperSize',
+  paper_type: 'paperType',
+  media_source: 'mediaSource',
+  print_scaling: 'printScaling',
+  page_range: 'pageRange',
+  page_set: 'pageSet',
+  mirror: 'mirror',
+  watermark_text: 'watermarkText',
+  number_up: 'numberUp',
+  page_border: 'pageBorder',
+};
+
+async function callTool(name, args, authCtx, req) {
+  switch (name) {
+    case 'login': {
+      const token = await loginAndIssueToken(args.password, getSessionId(req), args.label);
+      return {
+        ok: true,
+        token,
+        message:
+          '密码验证成功。请妥善保存此 token（仅显示这一次）。当前 MCP 会话已标记为已认证；后续可在 MCP 请求头携带 Authorization: Bearer <token> 实现永久免密，否则重新调用 login 即可。',
+      };
+    }
+    case 'auth_status': {
+      const printers = authCtx.ok && state.cupsWebApiKey ? await listPrintersRaw() : [];
+      return {
+        authenticated: Boolean(authCtx.ok),
+        via: authCtx.via || null,
+        hasBackendCredential: Boolean(state.cupsWebApiKey),
+        printerCount: printers.length,
+        printers: printers.map((p) => ({ name: pickPrinterName(p), uri: pickPrinterUri(p) })),
+      };
+    }
+    case 'list_printers': {
+      const printers = await listPrintersRaw();
+      return { count: printers.length, printers };
+    }
+    case 'get_printer_status': {
+      if (args.printer) {
+        const p = await resolvePrinter(args.printer);
+        const info = await cupsFetch('/api/printer-info?uri=' + encodeURIComponent(p.uri));
+        return { printer: p.name, uri: p.uri, info };
+      }
+      const printers = await listPrintersRaw();
+      const out = [];
+      for (const raw of printers) {
+        const uri = pickPrinterUri(raw);
+        const name = pickPrinterName(raw);
+        try {
+          const info = await cupsFetch('/api/printer-info?uri=' + encodeURIComponent(uri));
+          out.push({ printer: name, uri, info });
+        } catch (e) {
+          out.push({ printer: name, uri, error: e.message });
+        }
+      }
+      return { count: out.length, status: out };
+    }
+    case 'get_printer_options': {
+      const p = await resolvePrinter(args.printer);
+      const data = await cupsFetch('/api/printer-options?uri=' + encodeURIComponent(p.uri));
+      return { printer: p.name, uri: p.uri, options: data };
+    }
+    case 'print_text': {
+      const { text, filename } = args;
+      if (typeof text !== 'string' || text.length === 0) throw new Error('缺少 text 参数');
+      const fname = filename || `print-text-${Date.now()}.txt`;
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      return submitPrint(args.printer, blob, fname, args);
+    }
+    case 'print_file': {
+      const hasUrl = typeof args.url === 'string' && args.url.trim();
+      const hasB64 = typeof args.content_base64 === 'string' && args.content_base64.trim();
+      const hasPath = typeof args.file_path === 'string' && args.file_path.trim();
+      const sources = [hasUrl, hasB64, hasPath].filter(Boolean).length;
+      if (sources !== 1) throw new Error('请提供 url、content_base64、file_path 三者之一（且只能一个）');
+      let buf;
+      let filename = typeof args.filename === 'string' && args.filename.trim() ? args.filename.trim() : '';
+      let mime = '';
+      if (hasUrl) {
+        const f = await fetchUrlBuffer(args.url.trim());
+        buf = f.buf;
+        mime = f.contentType || '';
+        if (!filename) filename = f.filename || `file-${Date.now()}`;
+      } else if (hasB64) {
+        let b64 = args.content_base64.trim();
+        const m = /^data:[^;]*;base64,(.*)$/s.exec(b64);
+        if (m) b64 = m[1];
+        buf = Buffer.from(b64, 'base64');
+        if (buf.length === 0) throw new Error('content_base64 解码为空');
+        if (!filename) throw new Error('使用 content_base64 时必须提供 filename 参数（如 "report.pdf"）');
+      } else {
+        const p = expandHome(args.file_path.trim());
+        if (!fs.existsSync(p) || !fs.statSync(p).isFile()) throw new Error(`文件不存在: ${p}`);
+        const st = fs.statSync(p);
+        if (st.size > MAX_FETCH_BYTES) throw new Error(`文件过大（${st.size} 字节），上限 ${MAX_FETCH_BYTES} 字节`);
+        buf = fs.readFileSync(p);
+        if (!filename) filename = path.basename(p);
+      }
+      if (buf.length > MAX_FETCH_BYTES) throw new Error(`文件过大，上限 ${MAX_FETCH_BYTES} 字节`);
+      if (!mime || mime === 'application/octet-stream') mime = mimeFromFilename(filename, mime || 'application/octet-stream');
+      const blob = new Blob([buf], { type: mime });
+      return submitPrint(args.printer, blob, filename, args);
+    }
+    case 'print_url': {
+      const url = String(args.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) throw new Error('请提供合法的 http/https URL');
+      const f = await fetchUrlBuffer(url);
+      const ext = path.extname(f.filename).toLowerCase();
+      const isHtml =
+        f.contentType === 'text/html' ||
+        f.contentType === 'application/xhtml+xml' ||
+        ext === '.html' ||
+        ext === '.htm' ||
+        (!ext && f.contentType === '');
+      if (isHtml) {
+        const pdfBuf = await htmlToPdfBuffer(url);
+        const baseName = (f.filename || 'webpage').replace(/\.(html?|xhtml)$/i, '') || 'webpage';
+        return submitPrint(args.printer, new Blob([pdfBuf], { type: 'application/pdf' }), `${baseName}.pdf`, args);
+      }
+      let filename = f.filename || `download-${Date.now()}`;
+      let mime = f.contentType || mimeFromFilename(filename, 'application/octet-stream');
+      if (!ext && mime === 'application/pdf') filename += '.pdf';
+      return submitPrint(args.printer, new Blob([f.buf], { type: mime }), filename, args);
+    }
+    case 'list_jobs': {
+      const data = await cupsFetch('/api/cups-jobs');
+      const jobs = Array.isArray(data) ? data : data?.jobs || data || [];
+      return { count: Array.isArray(jobs) ? jobs.length : null, jobs };
+    }
+    case 'cancel_job': {
+      const jobId = Number(args.job_id);
+      if (!Number.isInteger(jobId) || jobId <= 0) throw new Error('缺少合法的 job_id');
+      let printerUri = typeof args.printer_uri === 'string' ? args.printer_uri.trim() : '';
+      if (!printerUri) {
+        if (!args.printer) throw new Error('需要提供 printer 或 printer_uri 参数');
+        printerUri = (await resolvePrinter(args.printer)).uri;
+      }
+      const data = await cupsFetch('/api/cups-jobs/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ printerUri, jobId }),
+      });
+      return data;
+    }
+    case 'list_print_history': {
+      const qs = new URLSearchParams();
+      if (args.start) qs.set('start', String(args.start));
+      if (args.end) qs.set('end', String(args.end));
+      const suffix = qs.toString() ? '?' + qs.toString() : '';
+      const data = await cupsFetch('/api/print-records' + suffix);
+      const list = Array.isArray(data) ? data : data?.records || [];
+      const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 100) : 10;
+      const items = list.slice(0, limit).map((r) => ({
+        id: r.id,
+        filename: r.filename,
+        status: r.status,
+        printerUri: r.printerUri,
+        jobId: r.jobId,
+        pages: r.pages,
+        copies: r.copies,
+        sides: r.sides,
+        isColor: r.isColor,
+        paperSize: r.paperSize,
+        createdAt: r.createdAt,
+      }));
+      return { total: list.length, count: items.length, records: items };
+    }
+    case 'reprint': {
+      const id = Number(args.record_id);
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少合法的 record_id');
+      const body = {};
+      for (const [k, target] of Object.entries(REPRINT_FIELD_MAP)) {
+        if (args[k] === undefined || args[k] === null) continue;
+        if (k === 'printer') {
+          body[target] = (await resolvePrinter(args[k])).uri;
+        } else {
+          body[target] = args[k];
+        }
+      }
+      const data = await cupsFetch(`/api/print-records/${id}/reprint`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return {
+        ...data,
+        note: '重打任务已提交到打印队列。可用 list_jobs 查看进行中任务，用 list_print_history 查看历史记录。',
+      };
+    }
+    default:
+      throw new Error(`未知工具: ${name}`);
+  }
+}
+
+// ---------------- MCP JSON-RPC ----------------
+
+async function processJsonRpc(req, msg, sessionIdRef) {
+  if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+    return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid Request' } };
+  }
+  const isNotification = msg.id === undefined || msg.id === null;
+  const reply = (result) => (isNotification ? null : { jsonrpc: '2.0', id: msg.id, result });
+  const replyError = (code, message) =>
+    isNotification ? null : { jsonrpc: '2.0', id: msg.id, error: { code, message } };
+
+  try {
+    switch (msg.method) {
+      case 'initialize': {
+        if (!sessionIdRef.value || !state.sessions[sessionIdRef.value]) {
+          sessionIdRef.value = crypto.randomUUID();
+          state.sessions[sessionIdRef.value] = { createdAt: new Date().toISOString(), authenticated: false };
+          pruneSessions();
+          saveState();
+        }
+        const protocolVersion =
+          typeof msg.params?.protocolVersion === 'string' && msg.params.protocolVersion
+            ? msg.params.protocolVersion
+            : '2025-06-18';
+        return reply({
+          protocolVersion,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+          instructions:
+            '这是私人打印机 MCP 服务。首次使用请先调用 login 工具提交打印系统密码完成验证，验证成功后会返回长期 token；后续连接可在请求头携带 Authorization: Bearer <token> 永久免密。常用流程：list_printers → print_text/print_file/print_url → list_jobs / list_print_history。',
+        });
+      }
+      case 'notifications/initialized':
+      case 'notifications/cancelled':
+      case 'notifications/roots/list_changed':
+      case 'notifications/progress':
+        return null;
+      case 'ping':
+        return reply({});
+      case 'tools/list':
+        return reply({ tools: TOOLS });
+      case 'tools/call': {
+        const name = msg.params?.name;
+        const args = msg.params?.arguments && typeof msg.params.arguments === 'object' ? msg.params.arguments : {};
+        if (typeof name !== 'string' || !name) {
+          return reply(toolText('缺少工具名称', true));
+        }
+        if (name === 'login') {
+          try {
+            const data = await callTool(name, args, { ok: true, via: 'login' }, req);
+            return reply(toolText(data));
+          } catch (e) {
+            return reply(toolText('认证失败：' + e.message, true));
+          }
+        }
+        const auth = checkAuth(req);
+        if (name === 'auth_status') {
+          try {
+            const data = await callTool(name, args, auth, req);
+            return reply(toolText(data));
+          } catch (e) {
+            return reply(toolText(`执行失败：${e.message}`, true));
+          }
+        }
+        if (!auth.ok) {
+          return reply(
+            toolText(
+              auth.invalidToken
+                ? '认证失败：提供的 token 无效。请重新调用 login 工具验证密码获取新 token。'
+                : '尚未认证：请先调用 login 工具提交密码完成首次验证，或在 MCP 请求头配置 Authorization: Bearer <token>。',
+              true
+            )
+          );
+        }
+        try {
+          const data = await callTool(name, args, auth, req);
+          return reply(toolText(data));
+        } catch (e) {
+          log(`tool ${name} failed:`, e.message);
+          return reply(toolText(`执行失败：${e.message}`, true));
+        }
+      }
+      case 'resources/list':
+        return reply({ resources: [] });
+      case 'prompts/list':
+        return reply({ prompts: [] });
+      default:
+        if (msg.method.startsWith('notifications/')) return null;
+        return replyError(-32601, `Method not found: ${msg.method}`);
+    }
+  } catch (e) {
+    log('rpc error:', e.message);
+    return replyError(-32603, `Internal error: ${e.message}`);
+  }
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function handleMcp(req, res) {
+  const sessionIdRef = { value: getSessionId(req) };
+  try {
+    if (req.method === 'DELETE') {
+      const sid = getSessionId(req);
+      if (sid && state.sessions[sid]) {
+        delete state.sessions[sid];
+        saveState();
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    if (req.method === 'GET') {
+      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, DELETE' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32000, message: 'SSE stream not supported; use POST /mcp' },
+        })
+      );
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, DELETE' });
+      res.end(JSON.stringify({ error: 'method not allowed' }));
+      return;
+    }
+
+    const raw = await readBody(req, MAX_REQUEST_BYTES);
+    let payload;
+    try {
+      payload = JSON.parse(raw.toString('utf8'));
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
+      return;
+    }
+
+    const msgs = Array.isArray(payload) ? payload : [payload];
+    const responses = [];
+    for (const msg of msgs) {
+      const r = await processJsonRpc(req, msg, sessionIdRef);
+      if (r) responses.push(r);
+    }
+
+    const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
+    if (sessionIdRef.value) headers['Mcp-Session-Id'] = sessionIdRef.value;
+
+    if (responses.length === 0) {
+      res.writeHead(202, headers);
+      res.end();
+      return;
+    }
+    res.writeHead(200, headers);
+    res.end(JSON.stringify(Array.isArray(payload) ? responses : responses[0]));
+  } catch (e) {
+    log('mcp handler error:', e.message);
+    if (!res.headersSent) {
+      res.writeHead(e.message === '请求体过大' ? 413 : 500, { 'Content-Type': 'application/json' });
+    }
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: e.message } }));
+  }
+}
+
+// ---------------- reverse proxy ----------------
+
+function proxyToCupsWeb(req, res) {
+  const headers = { ...req.headers };
+  if (req.headers.host) headers.host = req.headers.host;
+  const proxyReq = http.request(
+    {
+      host: CUPSWEB.hostname,
+      port: Number(CUPSWEB.port || 80),
+      method: req.method,
+      path: req.url,
+      headers,
+    },
+    (proxyRes) => {
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.rawHeaders);
+      proxyRes.pipe(res);
+    }
+  );
+  proxyReq.on('error', (err) => {
+    log('proxy error:', err.message, req.method, req.url);
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'cups-web 服务不可用' }));
+    } else {
+      res.end();
+    }
+  });
+  req.on('aborted', () => proxyReq.destroy());
+  req.pipe(proxyReq);
+}
+
+// ---------------- server ----------------
+
+const server = http.createServer((req, res) => {
+  const pathname = String(req.url || '').split('?')[0];
+  if (pathname === '/mcp' || pathname === '/mcp/') {
+    handleMcp(req, res);
+    return;
+  }
+  proxyToCupsWeb(req, res);
+});
+
+server.requestTimeout = 300000;
+server.headersTimeout = 65000;
+
+server.listen(PORT, '0.0.0.0', () => {
+  log(`listening on 0.0.0.0:${PORT}; /mcp -> MCP, others -> ${CUPSWEB_URL}; state=${STATE_FILE}`);
+});
+
+process.on('SIGTERM', () => {
+  log('SIGTERM, shutting down');
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+});

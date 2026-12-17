@@ -1,0 +1,5 @@
+.DS_Store
+state.json
+state.json.*
+*.log
+node_modules/
