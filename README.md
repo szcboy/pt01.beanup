@@ -89,12 +89,35 @@ server {
 
 cups-web 对同一 IP + 用户名在 15 分钟内连续失败 5 次会锁定 15 分钟。请勿反复试错密码。
 
+## 文件上传方案（按打印类型）
+
+所有上传最终由网关提交到 cups-web 的 `POST /api/print`（multipart）。Agent 也可随时调用 `print_guide` 工具获取同一份说明。
+
+| 打印类型 | 工具 | 文件如何提供 | 说明 |
+| --- | --- | --- | --- |
+| 纯文本 | `print_text` | `text` 字符串 | 无需上传文件；网关生成 UTF-8 文本文件（默认 `print-text-<时间戳>.txt`）后打印 |
+| 文档/文件（PDF、Office doc/xls/ppt/docx/xlsx/pptx、OFD、TXT/MD/CSV） | `print_file` | `url` / `content_base64` / `file_path` 三选一 | 见下方三种方案 |
+| 图片（png/jpg/jpeg/gif/webp/bmp/heic/heif/tif/tiff） | `print_file` | `url` / `content_base64` / `file_path` 三选一 | 每次调用一个文件，多张逐张调用；`content_base64` 必须带扩展名的 `filename` |
+| 网页 | `print_url` | `url` | HTML 自动用网关本机无头 Edge 转 PDF（超时 90s）；PDF/图片/Office 等直链直接提交 |
+| 历史文件 | `reprint` | `record_id` | 复用服务端已保存的文件，无需重新上传 |
+
+`print_file` 的三种上传方案（只能给一个）：
+
+1. **`url`**：公网可访问的文件直链（http/https），网关服务端下载后提交；单文件 ≤50MB，下载超时 90s；不会把 HTML 转 PDF（网页请用 `print_url`）。
+2. **`content_base64`**：文件字节的 base64（支持 `data:...;base64,` 前缀），**必须同时提供带正确扩展名的 `filename`**（如 `report.pdf`、`photo.jpg`）；解码后 ≤50MB；HTTP 请求体上限 80MB（base64 约为原文件 1.33 倍）。适合 Agent 既拿不到链接、服务端也访问不到文件路径的场景。
+3. **`file_path`**：网关所在机器的本机路径（支持 `~`），仅当 Agent 与网关同机或能访问该文件系统时可用；≤50MB；文件名默认取 basename。
+
+类型判定：优先按响应 `Content-Type`，其次按 `filename` 扩展名映射 MIME（`.pdf .txt .md .csv .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .doc .docx .xls .xlsx .ppt .pptx .ofd`）。缺少正确扩展名可能导致后端无法识别。
+
+通用限制：单文件 ≤50MB；MCP 请求体 ≤80MB；打印提交超时 300s；返回 `jobId` 仅表示已进入打印队列，可用 `list_jobs` / `list_print_history` 查询进展。
+
 ## MCP 工具
 
 | 工具 | 说明 |
 | --- | --- |
 | `login` | 首次验证密码，签发长期 token（免认证可调） |
 | `auth_status` | 查看当前认证状态（免认证可调） |
+| `print_guide` | 获取各打印类型上传方案与路径说明（免认证可调） |
 | `list_printers` | 列出打印机（名称、URI、型号） |
 | `get_printer_status` | 查询打印机实时状态（不传 printer 则查全部） |
 | `get_printer_options` | 查询指定打印机的驱动选项 |

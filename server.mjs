@@ -473,6 +473,42 @@ const printOptionProps = {
   },
 };
 
+const UPLOAD_GUIDE = `打印文件上传方案与路径（cups-web MCP）
+MCP 入口：POST <MCP服务地址>/mcp（Streamable HTTP，JSON-RPC 2.0）
+
+【一、纯文本】工具 print_text
+- 无需上传文件：把要打印的文字直接放入 text 参数（支持多行）。
+- 路径：text → UTF-8 文本文件（默认 print-text-<时间戳>.txt）→ 网关 POST /api/print → cups-web → CUPS 打印队列。
+
+【二、文档/文件】工具 print_file（PDF、Office doc/xls/ppt/docx/xlsx/pptx、OFD、TXT/MD/CSV）
+三种上传方案任选其一（且只能一个）：
+1) url（http/https 链接）：网关在服务端下载后提交，适合公开可访问的文件直链；单文件 ≤50MB，下载超时 90 秒。文件名与类型取自 URL 路径或响应头。
+2) content_base64（文件字节的 base64）：由 Agent 读取文件后编码传入，必须同时提供 filename（含正确扩展名，如 "report.pdf"、"合同.docx"）；支持 data URL 前缀（data:application/pdf;base64,....）。解码后 ≤50MB；HTTP 请求体上限 80MB（base64 约为原文件 1.33 倍）。适合 Agent 既拿不到链接、服务端也访问不到文件路径的场景。
+3) file_path（网关所在机器的本机路径）：支持 ~ 展开，如 "~/Documents/a.pdf"；仅在 Agent 与网关同机或能访问该文件系统时可用；≤50MB；文件名默认取 basename。
+类型判定：优先按响应 Content-Type，其次按 filename 扩展名（.pdf .txt .md .csv .png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff .doc .docx .xls .xlsx .ppt .pptx .ofd）映射 MIME。请务必保留正确扩展名，否则后端可能无法识别。
+
+【三、图片】工具 print_file（.png .jpg .jpeg .gif .webp .bmp .heic .heif .tif .tiff）
+- 同样三种方案任选其一：url / content_base64 / file_path。
+- content_base64 必须带 filename（如 "photo.jpg"）；file_path 自动取文件名与扩展名；url 若路径无扩展名需显式传 filename。
+- 每次调用打印一个图片文件；多张图片请逐张调用（可各自设置打印参数）。
+- 图片按原文件交给 cups-web 图片打印流程，可用通用选项：copies、orientation、paper_size、color、media_source、print_scaling 等。
+
+【四、网页与任意链接】工具 print_url
+- 传入 http/https URL，网关先请求判定类型：
+  - 网页（Content-Type 为 text/html 或 application/xhtml+xml，或扩展名 .html/.htm，或无法判定）→ 网关在本机用无头 Microsoft Edge 渲染为 PDF（超时 90 秒，输出 "<网页名>.pdf"）→ 提交打印；要求网关机器已安装 Edge，需登录/强交互页面可能失败，建议改用 PDF 直链或 print_file。
+  - PDF/图片/Office/文本等文件直链 → 直接按原类型提交（Office 由 cups-web 转换）。
+- 注意：print_file 的 url 方案不会把 HTML 转 PDF，打印网页请用 print_url。
+
+【五、重打历史文件】工具 reprint
+- 传入 record_id 即可复用服务端已保存的文件，无需重新上传；可覆盖 printer、copies、duplex、paper_size 等参数。
+
+【通用限制与约定】
+- 单文件上限 50MB；MCP HTTP 请求体上限 80MB；打印提交超时 300 秒。
+- 所有方案最终都由网关以 multipart POST /api/print 提交到 cups-web。
+- 返回 jobId 只代表任务已进入打印队列（IPP 已接受），不代表已物理打印完成；用 list_jobs 查进行中任务，用 list_print_history 查历史。
+- printer 不传且仅有一台打印机时自动使用；多台时请先 list_printers 再显式传 printer。
+- 首次使用请先调用 login 工具提交 cups-web 管理员密码，保存返回的 mcp_ token 并配置到请求头 Authorization: Bearer <token>。`;
+
 const TOOLS = [
   {
     name: 'login',
@@ -490,6 +526,12 @@ const TOOLS = [
   {
     name: 'auth_status',
     description: '查看当前 MCP 连接是否已经通过认证，以及认证方式和可用打印机数量。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'print_guide',
+    description:
+      '获取每种打印类型的文件上传方案与路径说明：纯文本、文档/文件（PDF/Office/文本/OFD）、图片、网页各自如何传入（url / content_base64 / file_path / text），限制及注意事项。打印前不确定如何提供文件时先调用它。',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -520,11 +562,12 @@ const TOOLS = [
   },
   {
     name: 'print_text',
-    description: '把一段纯文本直接打印出来（适合打印便签、订单小票、临时内容）。',
+    description:
+      '打印纯文本：无需上传文件，直接把文字放入 text（支持多行）。网关会生成 UTF-8 文本文件并以普通文本打印。适合便签、小票、临时内容。',
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: '要打印的文本内容' },
+        text: { type: 'string', description: '要打印的文本内容（可直接传多行文本）' },
         printer: { type: 'string', description: '打印机名称或 URI；不传且只有一台打印机时自动使用该打印机' },
         filename: { type: 'string', description: '可选，显示在打印历史中的文件名' },
         ...printOptionProps,
@@ -535,14 +578,28 @@ const TOOLS = [
   {
     name: 'print_file',
     description:
-      '打印一个文件。支持三种来源（任选一种）：url（网络文件链接）、content_base64（文件内容的 base64，可带 data URL 前缀）、file_path（本机文件路径）。支持 PDF、Office(docx/xlsx/pptx)、图片、纯文本、OFD 等。',
+      '打印单个文件（PDF、Office doc/docx/xls/xlsx/ppt/pptx、图片、TXT/MD/CSV、OFD 等）。上传方案三选一（只能给一个）：① url=公网可访问的文件直链，网关服务端下载（≤50MB，超时90s；不会把 HTML 转 PDF，网页请用 print_url）；② content_base64=文件字节 base64，必须同时给 filename（含扩展名，可带 data URL 前缀；解码后≤50MB，HTTP 请求体≤80MB）；③ file_path=网关所在机器的本机路径（支持 ~，仅 Agent 与网关同机/可访问该文件系统时可用，≤50MB）。图片同样走这三种方案，每次一个文件。详细说明可调用 print_guide。',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: '要打印的文件 URL（http/https）' },
-        content_base64: { type: 'string', description: '文件内容的 base64 编码' },
-        file_path: { type: 'string', description: '本机文件绝对路径（支持 ~）' },
-        filename: { type: 'string', description: '文件名（用于判断类型和显示在历史中；base64 来源建议必填）' },
+        url: {
+          type: 'string',
+          description: '方案①：文件直链（http/https），网关服务端下载后打印（≤50MB，90s 超时；不适用于 HTML 网页）',
+        },
+        content_base64: {
+          type: 'string',
+          description:
+            '方案②：文件字节的 base64（可带 data:...;base64, 前缀）；使用本方案必须同时提供 filename（含正确扩展名），解码后 ≤50MB',
+        },
+        file_path: {
+          type: 'string',
+          description: '方案③：网关所在机器的本机文件路径（支持 ~）；仅同机/可直接访问该文件系统时可用，≤50MB',
+        },
+        filename: {
+          type: 'string',
+          description:
+            '文件名，用于判定类型和显示在历史中。content_base64 方案必填且必须带正确扩展名（如 report.pdf、photo.jpg）；url/file_path 方案可省略',
+        },
         printer: { type: 'string', description: '打印机名称或 URI；不传且只有一台打印机时自动使用该打印机' },
         ...printOptionProps,
       },
@@ -551,11 +608,11 @@ const TOOLS = [
   {
     name: 'print_url',
     description:
-      '打印一个网页或网络文件链接。网页会自动用无头浏览器转成 PDF 后打印；PDF/图片等文件直接打印；Office 文件走转换后打印。',
+      '打印一个网页或网络链接（上传方案：URL）。网关先请求该 URL 判断类型：HTML 网页（Content-Type text/html/xhtml、扩展名 .html/.htm 或无法判定）会自动用网关本机的无头 Microsoft Edge 渲染为 PDF 再打印（超时 90s，需要网页可公开访问；需登录/强交互页面可能失败）；PDF/图片/Office/文本等文件直链则直接按原类型提交（Office 由 cups-web 转换）。单文件 ≤50MB。若链接实际是文件且想跳过 HTML 检测，也可用 print_file 的 url 方案。',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: '网页或文件的 URL（http/https）' },
+        url: { type: 'string', description: '网页或文件直链（http/https，≤50MB）' },
         printer: { type: 'string', description: '打印机名称或 URI；不传且只有一台打印机时自动使用该打印机' },
         ...printOptionProps,
       },
@@ -695,6 +752,9 @@ async function callTool(name, args, authCtx, req) {
       const data = await cupsFetch('/api/printer-options?uri=' + encodeURIComponent(p.uri));
       return { printer: p.name, uri: p.uri, options: data };
     }
+    case 'print_guide': {
+      return UPLOAD_GUIDE;
+    }
     case 'print_text': {
       const { text, filename } = args;
       if (typeof text !== 'string' || text.length === 0) throw new Error('缺少 text 参数');
@@ -722,7 +782,10 @@ async function callTool(name, args, authCtx, req) {
         if (m) b64 = m[1];
         buf = Buffer.from(b64, 'base64');
         if (buf.length === 0) throw new Error('content_base64 解码为空');
-        if (!filename) throw new Error('使用 content_base64 时必须提供 filename 参数（如 "report.pdf"）');
+        if (!filename)
+          throw new Error(
+            '使用 content_base64 时必须提供 filename 参数且带扩展名（如 "report.pdf"、"photo.jpg"），否则无法判定文件类型；可调用 print_guide 查看各类型上传方案'
+          );
       } else {
         const p = expandHome(args.file_path.trim());
         if (!fs.existsSync(p) || !fs.statSync(p).isFile()) throw new Error(`文件不存在: ${p}`);
@@ -856,7 +919,13 @@ async function processJsonRpc(req, msg, sessionIdRef) {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions:
-            '这是私人打印机 MCP 服务。首次使用请先调用 login 工具提交打印系统密码完成验证，验证成功后会返回长期 token；后续连接可在请求头携带 Authorization: Bearer <token> 永久免密。常用流程：list_printers → print_text/print_file/print_url → list_jobs / list_print_history。',
+            '这是私人打印机 MCP 服务（Streamable HTTP，入口 POST /mcp）。首次使用请先调用 login 工具提交 cups-web 管理员密码，验证成功会返回长期 token（仅显示一次）；后续请求头带 Authorization: Bearer <token> 即可永久免密，当前会话也会免密。\n' +
+            '文件上传方案（不同打印类型）：\n' +
+            '• 纯文本：用 print_text，直接把文字放 text 参数，无需上传文件。\n' +
+            '• 文档/图片（PDF、Office、TXT、OFD、png/jpg 等）：用 print_file，三种方案三选一——url（公网文件直链，网关服务端下载，≤50MB，90s 超时，不会转 HTML）、content_base64（文件字节 base64，必须同时给带扩展名的 filename，单文件≤50MB、请求体≤80MB）、file_path（网关所在机器本机路径，支持 ~，仅同机/可访问该文件系统时可用）。每次调用一个文件，多张图片逐张调用。\n' +
+            '• 网页：用 print_url，网关会用本机无头 Edge 把 HTML 渲染成 PDF 再打印；PDF/图片等文件直链直接打印。\n' +
+            '• 重打历史文件：用 reprint（record_id），无需重新上传。\n' +
+            '详细说明与限制可先调用 print_guide 工具。常用流程：list_printers → print_text / print_file / print_url → list_jobs / list_print_history。',
         });
       }
       case 'notifications/initialized':
@@ -883,7 +952,7 @@ async function processJsonRpc(req, msg, sessionIdRef) {
           }
         }
         const auth = checkAuth(req);
-        if (name === 'auth_status') {
+        if (name === 'auth_status' || name === 'print_guide') {
           try {
             const data = await callTool(name, args, auth, req);
             return reply(toolText(data));
